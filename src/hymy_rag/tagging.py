@@ -4,13 +4,14 @@ import json
 import os
 import re
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from urllib import error, request
 
-from .io import read_json, read_jsonl, write_json, write_jsonl
-from .models import TaggedQuote
+from .io import count_jsonl, iter_jsonl, read_json, write_json, write_jsonl, write_text
+from .models import QuoteIds, TaggedQuote
 
 ACTIVE_BATCH_MANIFEST = "active_batches.json"
 
@@ -81,49 +82,65 @@ def make_batches(
     skip_existing: bool = False,
     tagged_dir: Path | None = None,
 ) -> dict[str, int]:
-    rows = read_jsonl(clean_path)
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
     system_prompt, user_prefix = load_prompt_parts(prompt_path)
-    prompt_overhead = system_prompt + "\n\n" + user_prefix
-    output_dir.mkdir(parents=True, exist_ok=True)
     batch_prefix = f"pending_{batch_size:02d}_batch_"
-    tagged_ids = _collect_tagged_ids(tagged_dir) if skip_existing else set()
-    pending_rows = [row for row in rows if str(row["id"]) not in tagged_ids]
-    _clear_pending_batches(output_dir)
-    if tagged_dir is not None and tagged_dir.exists():
-        _clear_pending_tagged_outputs(tagged_dir, batch_prefix)
-    count = 0
-    slim_rows = [_slim_prompt_row(row) for row in pending_rows]
+    tagged = _collect_tagged_keys(tagged_dir) if skip_existing else set()
+    ids = QuoteIds()
+    total_rows = pending_rows = input_tokens = batch_number = 0
     batch_files: list[str] = []
-    for start in range(0, len(pending_rows), batch_size):
-        count += 1
-        batch = pending_rows[start : start + batch_size]
-        slim_batch = slim_rows[start : start + batch_size]
-        batch_json = output_dir / f"{batch_prefix}{count:03d}.json"
-        batch_prompt = output_dir / f"{batch_prefix}{count:03d}_prompt.md"
-        batch_files.append(batch_json.name)
+    batch: list[dict[str, object]] = []
+
+    def emit_batch() -> None:
+        nonlocal input_tokens, batch_number
+        user_prompt = _batch_prompt(batch, user_prefix)
+        input_tokens += _estimate_tokens(system_prompt) + _estimate_tokens(user_prompt)
+        batch_number += 1
+        name = f"{batch_prefix}{batch_number:03d}"
+        while not dry_run and tagged_dir is not None:
+            previous = tagged_dir / f"{name}_tagged.json"
+            if not previous.exists() or _batch_matches(previous, batch):
+                break
+            batch_number += 1
+            name = f"{batch_prefix}{batch_number:03d}"
+        batch_files.append(f"{name}.json")
         if not dry_run:
-            batch_json.write_text(json.dumps(batch, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            batch_prompt.write_text(
-                f"[system]\n{system_prompt}\n\n[user]\n{user_prefix}\n" + json.dumps(slim_batch, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
+            write_json(output_dir / f"{name}.json", batch)
+            write_text(output_dir / f"{name}_prompt.md", f"[system]\n{system_prompt}\n\n[user]\n{user_prompt}\n")
+        batch.clear()
+
+    for row in iter_jsonl(clean_path):
+        total_rows += 1
+        quote_id = ids.add(str(row["id"]), row["content"], _question(row))
+        if quote_id is None:
+            continue
+        row["id"] = quote_id
+        if tagged and _record_key(row) in tagged:
+            continue
+        pending_rows += 1
+        batch.append(row)
+        if len(batch) == batch_size:
+            emit_batch()
+    if batch:
+        emit_batch()
     manifest = {
         "batch_prefix": batch_prefix,
         "batch_size": batch_size,
-        "total_rows": len(rows),
-        "existing_tagged_unique": len(tagged_ids),
-        "pending_rows": len(pending_rows),
+        "total_rows": total_rows,
+        "existing_tagged_unique": len(tagged),
+        "pending_rows": pending_rows,
         "batch_files": batch_files,
     }
     if not dry_run:
         write_json(output_dir / ACTIVE_BATCH_MANIFEST, manifest)
     return {
-        "batch_count": count,
-        "record_count": len(pending_rows),
-        "total_row_count": len(rows),
-        "existing_tagged_unique": len(tagged_ids),
-        "input_tokens_estimate": _estimate_batch_input_tokens(slim_rows, prompt_overhead),
-        "output_tokens_estimate": _estimate_batch_output_tokens(pending_rows),
+        "batch_count": len(batch_files),
+        "record_count": pending_rows,
+        "total_row_count": total_rows,
+        "existing_tagged_unique": len(tagged),
+        "input_tokens_estimate": input_tokens,
+        "output_tokens_estimate": pending_rows * 60,
     }
 
 
@@ -131,23 +148,27 @@ def import_tagged(paths: list[Path], output_path: Path, force: bool = False) -> 
     resolved_paths = _expand_json_paths(paths)
     if not resolved_paths:
         raise TaggedImportError("未找到任何打标文件，请检查路径")
-    tagged: list[TaggedQuote] = []
-    seen: set[str] = set()
-    for path in resolved_paths:
-        data = read_json(path)
-        if not isinstance(data, list):
-            raise ValueError(f"{path} must be a JSON array")
-        for item in data:
-            quote = TaggedQuote.from_dict(item)
-            key = quote.id or quote.content
-            if key in seen:
-                continue
-            seen.add(key)
-            tagged.append(quote)
-    if not tagged and not force:
-        raise TaggedImportError("导入结果为 0 条，已拒绝覆盖已有 quotes_tagged.jsonl；如需强制覆盖，请加 --force")
-    write_jsonl(output_path, [quote.to_dict() for quote in tagged])
-    return TaggedImportResult(count=len(tagged), files_found=len(resolved_paths))
+    ids = QuoteIds()
+    count = 0
+
+    def tagged_rows() -> Iterator[dict[str, object]]:
+        nonlocal count
+        for path in resolved_paths:
+            data = read_json(path)
+            if not isinstance(data, list):
+                raise ValueError(f"{path} must be a JSON array")
+            for item in data:
+                quote = TaggedQuote.from_dict(item)
+                quote_id = ids.add(quote.id, quote.content, quote.source_question)
+                if quote_id is not None:
+                    quote.id = quote_id
+                    count += 1
+                    yield quote.to_dict()
+        if not count and not force:
+            raise TaggedImportError("导入结果为 0 条，已拒绝覆盖已有 quotes_tagged.jsonl；如需强制覆盖，请加 --force")
+
+    write_jsonl(output_path, tagged_rows())
+    return TaggedImportResult(count=count, files_found=len(resolved_paths))
 
 
 def run_tagging(
@@ -225,8 +246,8 @@ def run_tagging(
         total_tokens=total_tokens,
         elapsed_seconds=time.time() - started_at,
         actual_cost_rmb=_actual_cost_rmb(config["model"], prompt_tokens, completion_tokens),
-        cumulative_tagged_count=len(_collect_tagged_ids(output_dir)),
-        total_available_count=len(read_jsonl(Path(__file__).resolve().parents[2] / "data" / "processed" / "quotes_clean.jsonl")),
+        cumulative_tagged_count=len(_collect_tagged_keys(output_dir)),
+        total_available_count=count_jsonl(Path(__file__).resolve().parents[2] / "data" / "processed" / "quotes_clean.jsonl"),
         average_batch_seconds=(time.time() - started_at) / max(len(selected), 1),
     )
 
@@ -241,7 +262,11 @@ def tag_single_batch(
     retries: int = 3,
 ) -> BatchTagRunResult:
     batch_rows = read_json(batch_path)
+    if len({str(row["id"]) for row in batch_rows}) != len(batch_rows):
+        raise TaggingConfigError(f"{batch_path.name} 含重复 id，请重新生成批次")
     if output_path.exists():
+        if not _batch_matches(output_path, batch_rows):
+            raise TaggingConfigError(f"{output_path.name} 与当前批次不匹配，请重新生成批次")
         return BatchTagRunResult(
             batch_name=batch_path.stem,
             output_path=output_path,
@@ -336,11 +361,36 @@ def _expand_json_paths(paths: list[Path]) -> list[Path]:
     return expanded
 
 
-def _collect_tagged_ids(tagged_dir: Path | None) -> set[str]:
+def _question(row: dict[str, object]) -> str:
+    return str(row.get("source_question") or row.get("trigger") or "").strip()
+
+
+def _record_key(row: dict[str, object]) -> tuple[str, str, str]:
+    base_id = re.sub(r"~[0-9a-f]{16}$", "", str(row["id"]))
+    return base_id, str(row["content"]).strip(), _question(row)
+
+
+def _is_tagged(row: object) -> bool:
+    return isinstance(row, dict) and "id" in row and all(row.get(key) for key in ("content", "domains", "type"))
+
+
+def _batch_matches(path: Path, batch: list[dict[str, object]]) -> bool:
+    try:
+        previous = read_json(path)
+        return (
+            isinstance(previous, list)
+            and all(_is_tagged(row) for row in previous)
+            and sorted(map(_record_key, previous)) == sorted(map(_record_key, batch))
+        )
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+def _collect_tagged_keys(tagged_dir: Path | None) -> set[tuple[str, str, str]]:
     if tagged_dir is None or not tagged_dir.exists():
         return set()
-    ids: set[str] = set()
-    for path in sorted(tagged_dir.glob("*_tagged.json")):
+    keys: set[tuple[str, str, str]] = set()
+    for path in tagged_dir.rglob("*_tagged.json"):
         try:
             data = read_json(path)
         except Exception:
@@ -348,28 +398,9 @@ def _collect_tagged_ids(tagged_dir: Path | None) -> set[str]:
         if not isinstance(data, list):
             continue
         for row in data:
-            rid = str(row.get("id") or "").strip()
-            if rid:
-                ids.add(rid)
-    return ids
-
-
-def _clear_pending_batches(output_dir: Path) -> None:
-    for path in output_dir.glob("pending_batch_*"):
-        if path.is_file():
-            path.unlink()
-    for path in output_dir.glob("pending_*_batch_*"):
-        if path.is_file():
-            path.unlink()
-    manifest_path = output_dir / ACTIVE_BATCH_MANIFEST
-    if manifest_path.exists():
-        manifest_path.unlink()
-
-
-def _clear_pending_tagged_outputs(tagged_dir: Path, batch_prefix: str) -> None:
-    for path in tagged_dir.glob(f"{batch_prefix}*_tagged.json"):
-        if path.is_file():
-            path.unlink()
+            if _is_tagged(row):
+                keys.add(_record_key(row))
+    return keys
 
 
 def estimate_tagging_cost(summary: dict[str, int]) -> dict[str, float]:
@@ -389,14 +420,9 @@ def estimate_tagging_cost(summary: dict[str, int]) -> dict[str, float]:
     }
 
 
-def _estimate_batch_input_tokens(rows: list[dict[str, object]], prompt_text: str) -> int:
-    rows_text = json.dumps(rows, ensure_ascii=False)
-    return _estimate_tokens(prompt_text) + _estimate_tokens(rows_text)
-
-
-def _estimate_batch_output_tokens(rows: list[dict[str, object]]) -> int:
-    per_row = 60
-    return len(rows) * per_row
+def _batch_prompt(rows: list[dict[str, object]], user_prefix: str) -> str:
+    slim_rows = [_slim_prompt_row(row) for row in rows]
+    return user_prefix + "\n" + json.dumps(slim_rows, ensure_ascii=False, separators=(",", ":"))
 
 
 def _estimate_tokens(text: str) -> int:
@@ -408,7 +434,7 @@ def _slim_prompt_row(row: dict[str, object]) -> dict[str, object]:
         "id": row["id"],
         "content": row["content"],
     }
-    trigger = str(row.get("trigger") or "").strip()
+    trigger = _question(row)
     if trigger:
         prompt_row["trigger"] = trigger
     return prompt_row
@@ -425,8 +451,7 @@ def _tag_rows_with_recovery(
     retries: int,
     preferred_chunk_size: int = 20,
 ) -> tuple[list[dict[str, object]], dict[str, int]]:
-    slim_batch = [_slim_prompt_row(row) for row in rows]
-    user_prompt = user_prefix + "\n" + json.dumps(slim_batch, ensure_ascii=False, indent=2)
+    user_prompt = _batch_prompt(rows, user_prefix)
     last_error = ""
     for attempt in range(1, retries + 1):
         try:
@@ -560,7 +585,7 @@ def _index_tagged_rows(
     source_map = {str(row["id"]): row for row in batch_rows}
     tagged_map: dict[str, dict[str, object]] = {}
     for tagged in tagged_rows:
-        tagged_id = str(tagged.get("id") or "").strip()
+        tagged_id = str(tagged["id"]).strip() if tagged.get("id") is not None else ""
         if tagged_id and tagged_id in source_map and tagged_id not in tagged_map:
             tagged_map[tagged_id] = tagged
     return tagged_map
@@ -570,24 +595,24 @@ def _merge_tagged_rows_from_map(
     batch_rows: list[dict[str, object]],
     tagged_map: dict[str, dict[str, object]],
 ) -> list[dict[str, object]]:
-    source_map = {str(row["id"]): row for row in batch_rows}
     merged: list[dict[str, object]] = []
     for source in batch_rows:
         tagged_id = str(source["id"])
         if tagged_id not in tagged_map:
             raise RemoteTaggingError(f"缺少 id={tagged_id} 的打标结果")
         tagged = tagged_map[tagged_id]
-        source = source_map[tagged_id]
+        question = _question(source)
+        content = str(source["content"])
         merged.append(
             TaggedQuote(
                 id=str(source["id"]),
-                source_id=str(source["source_id"]),
+                source_id=str(source.get("source_id", tagged_id)),
                 date=str(source.get("date") or "unknown")[:10],
                 type_origin=str(source.get("type_origin") or "reply"),
-                source_question=str(source.get("source_question") or ""),
-                content=str(source["content"]),
-                domains=_normalize_domains(tagged.get("domains"), source_text=_tag_source_text(source)),
-                type=_normalize_type(tagged.get("type"), source_text=_tag_source_text(source)),
+                source_question=question,
+                content=content,
+                domains=_normalize_domains(tagged.get("domains"), source_text=content + "\n" + question),
+                type=_normalize_type(tagged.get("type"), source_text=content),
             ).to_dict()
         )
     return merged
@@ -596,10 +621,9 @@ def _merge_tagged_rows_from_map(
 def _normalize_type(value: object, source_text: str) -> str:
     allowed = {"思维方式", "方法论", "价值观", "事实陈述/推测预测", "故事案例"}
     text = str(value or "").strip()
-    if text not in allowed:
-        text = "事实陈述/推测预测"
-    override = _infer_type(source_text)
-    return override or text
+    if text in allowed:
+        return text
+    return _infer_type(source_text) or "事实陈述/推测预测"
 
 
 def _normalize_domains(value: object, source_text: str) -> list[str]:
@@ -638,12 +662,6 @@ def _as_list(value: object) -> list[str]:
         return [str(item).strip() for item in value if str(item).strip()]
     text = str(value).strip()
     return [text] if text else []
-
-
-def _tag_source_text(source: dict[str, object]) -> str:
-    content = str(source.get("content") or "")
-    trigger = str(source.get("trigger") or "")
-    return content + "\n" + trigger
 
 
 def _infer_domains(text: str) -> list[str]:

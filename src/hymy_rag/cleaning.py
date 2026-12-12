@@ -8,13 +8,15 @@ from pathlib import Path
 from typing import Any
 
 from .io import read_json
-from .models import CleanQuote
+from .models import CleanQuote, QuoteIds
 
 
 DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
 PUNCT_RE = re.compile(r"[\W_]+", re.UNICODE)
 SYMBOL_ONLY_RE = re.compile(r"^[\W_]+$", re.UNICODE)
 PURE_NUMBER_RE = re.compile(r"^\d+$")
+MEANING_RE = re.compile(r"\d+(?:\.\d+)?%?|[不没无非别莫勿]")
+SHORT_TEXT = 8
 SHORT_FILLER_BLACKLIST = {
     "插",
     "幸福",
@@ -61,11 +63,13 @@ def load_clean_quotes_report(
 ) -> IngestReport:
     if filter_level not in FILTER_LEVELS:
         raise ValueError(f"unsupported filter_level: {filter_level}")
+    if not 0 <= dedup_threshold <= 1:
+        raise ValueError("dedup_threshold must be between 0 and 1")
     resolved_paths = _expand_json_paths(paths)
     quotes: list[CleanQuote] = []
     normalized_quotes: list[str] = []
-    seen_exact: dict[str, int] = {}
-    candidate_buckets: dict[str, list[int]] = {}
+    seen_exact: set[tuple[str, str, str]] = set()
+    candidate_buckets: dict[tuple[str, str, tuple[str, ...]], dict[str, list[int]]] = {}
     report = IngestReport(total_files=len(resolved_paths))
     for path in resolved_paths:
         try:
@@ -89,32 +93,43 @@ def load_clean_quotes_report(
             if decision is None:
                 continue
             quote = decision
-            fingerprint = _fingerprint(quote.content)
+            question = _fingerprint(quote.source_question)
+            fingerprint = (quote.type_origin, question, _fingerprint(quote.content))
             if fingerprint in seen_exact:
                 report.dedup_counts["exact_duplicate"] += 1
                 continue
-            normalized = _normalized_text(quote.content)
+            seen_exact.add(fingerprint)
+            normalized = _normalized_text(quote.content) if dedup_threshold < 1 else ""
+            if len(normalized) < SHORT_TEXT:
+                quotes.append(quote)
+                normalized_quotes.append(normalized)
+                continue
+            context = question if len(question) >= SHORT_TEXT else ""
+            key = (quote.type_origin, context, tuple(MEANING_RE.findall(quote.content)))
+            buckets = candidate_buckets.setdefault(key, {})
             duplicate_index = _find_near_duplicate(
                 existing=normalized_quotes,
                 candidate=normalized,
                 threshold=dedup_threshold,
-                buckets=candidate_buckets,
+                buckets=buckets,
+                quotes=quotes,
+                question=question,
             )
             if duplicate_index is not None:
                 existing = quotes[duplicate_index]
                 if len(quote.content) > len(existing.content):
                     quotes[duplicate_index] = quote
                     normalized_quotes[duplicate_index] = normalized
-                    del seen_exact[_fingerprint(existing.content)]
-                    seen_exact[fingerprint] = duplicate_index
-                    _register_candidate_bucket(candidate_buckets, normalized, duplicate_index)
+                    _register_candidate_bucket(buckets, normalized, duplicate_index)
                 report.dedup_counts["near_duplicate"] += 1
                 continue
-            seen_exact[fingerprint] = len(quotes)
             index = len(quotes)
             quotes.append(quote)
             normalized_quotes.append(normalized)
-            _register_candidate_bucket(candidate_buckets, normalized, index)
+            _register_candidate_bucket(buckets, normalized, index)
+    ids = QuoteIds()
+    for quote in quotes:
+        quote.id = ids.add(quote.id, quote.content, quote.source_question) or quote.id
     report.quotes = quotes
     return report
 
@@ -135,13 +150,12 @@ def normalize_text(text: str) -> str:
 def _clean_item(item: Any, path: Path, keep_empty_answer: bool, filter_level: str) -> CleanQuote | FilteredOut | None:
     if not isinstance(item, dict):
         return None
-    source_id = str(item.get("id") or "")
+    source_id = str(item["id"]) if item.get("id") is not None else ""
     raw_time = str(item.get("publish_time") or item.get("time") or "")
     date = _extract_date(raw_time)
     raw_question = normalize_text(str(item.get("question") or item.get("content") or ""))
-    has_answer = item.get("answer") is not None and normalize_text(str(item.get("answer") or "")) != ""
-    raw_answer = normalize_text(str(item.get("answer") or ""))
-    if has_answer:
+    raw_answer = normalize_text(str(item["answer"])) if item.get("answer") is not None else ""
+    if raw_answer:
         content = raw_answer
         trigger = raw_question or None
         type_origin = "reply"
@@ -180,16 +194,13 @@ def _clean_item(item: Any, path: Path, keep_empty_answer: bool, filter_level: st
 def _filter_reason(content: str, trigger: str | None, filter_level: str) -> str | None:
     if filter_level == "none":
         return None
-    normalized_content = normalize_text(content)
-    normalized_trigger = normalize_text(trigger or "")
-    if filter_level == "strict":
-        if len(normalized_content) < 8 and len(normalized_trigger) < 8:
-            return "too_short_both"
-    if _is_pure_digits(normalized_content):
+    if filter_level == "strict" and len(content) < SHORT_TEXT and len(trigger or "") < SHORT_TEXT:
+        return "too_short_both"
+    if _is_pure_digits(content):
         return "pure_digits"
-    if _is_pure_symbol_or_emoji(normalized_content):
+    if _is_pure_symbol_or_emoji(content):
         return "pure_symbol_or_emoji"
-    if normalized_content in SHORT_FILLER_BLACKLIST:
+    if content in SHORT_FILLER_BLACKLIST:
         return "blacklist_short_filler"
     return None
 
@@ -220,11 +231,7 @@ def _expand_json_paths(paths: list[Path]) -> list[Path]:
 
 
 def _normalized_text(text: str) -> str:
-    compact = normalize_text(text)
-    compact = compact.replace("，", ",").replace("。", ".").replace("；", ";").replace("：", ":")
-    compact = compact.replace("！", "!").replace("？", "?")
-    compact = PUNCT_RE.sub("", compact.lower())
-    return compact
+    return PUNCT_RE.sub("", text.lower())
 
 
 def _find_near_duplicate(
@@ -232,23 +239,28 @@ def _find_near_duplicate(
     candidate: str,
     threshold: float,
     buckets: dict[str, list[int]],
+    quotes: list[CleanQuote],
+    question: str,
 ) -> int | None:
-    candidate_indices = _candidate_indices(buckets, candidate)
-    for index in candidate_indices:
+    matcher = None
+    for index in _candidate_indices(buckets, candidate):
         text = existing[index]
-        if not text or not candidate:
+        if text == candidate:
+            if question == _fingerprint(quotes[index].source_question):
+                return index
             continue
-        if not _roughly_same_length(text, candidate):
+        if 2 * min(len(text), len(candidate)) <= threshold * (len(text) + len(candidate)):
             continue
-        if SequenceMatcher(None, text, candidate).ratio() > threshold:
+        if matcher is None:
+            matcher = SequenceMatcher(None, "", candidate)
+        matcher.set_seq1(text)
+        if matcher.quick_ratio() > threshold and matcher.ratio() > threshold:
             return index
     return None
 
 
 def _candidate_indices(buckets: dict[str, list[int]], candidate: str) -> list[int]:
     keys = _bucket_keys(candidate)
-    if not keys:
-        return list(range(sum(len(v) for v in buckets.values())))
     indices: set[int] = set()
     for key in keys:
         indices.update(buckets.get(key, []))
@@ -263,25 +275,14 @@ def _register_candidate_bucket(buckets: dict[str, list[int]], text: str, index: 
 def _bucket_keys(text: str) -> list[str]:
     if not text:
         return []
-    compact = text[:10]
-    tail = text[-10:]
     middle_start = max(0, len(text) // 2 - 3)
     middle = text[middle_start : middle_start + 6]
-    keys = {
-        f"p:{compact}",
+    return [
         f"p6:{text[:6]}",
-        f"s:{tail}",
         f"s6:{text[-6:]}",
         f"m:{middle}",
-        f"ps:{text[:4]}:{tail[-4:]}",
-    }
-    return sorted(keys)
-
-
-def _roughly_same_length(left: str, right: str) -> bool:
-    shorter = max(1, min(len(left), len(right)))
-    longer = max(len(left), len(right))
-    return longer / shorter <= 1.35
+        f"ps:{text[:4]}:{text[-4:]}",
+    ]
 
 
 def _is_pure_symbol_or_emoji(text: str) -> bool:

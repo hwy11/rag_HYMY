@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HYMY 语录库</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" type="module"></script>
+</head>
+<body>
+  <button id="shade" aria-label="关闭侧栏"></button>
+  <aside id="sidebar">
+    <a class="brand" href="#search"><span data-icon="library-big"></span>HYMY <small>语录库</small></a>
+    <nav>
+      <a href="#search"><span data-icon="search"></span>语录检索</a>
+      <a href="#history"><span data-icon="history"></span>生成历史</a>
+      <a href="#report"><span data-icon="chart-no-axes-combined"></span>检索评测</a>
+    </nav>
+    <div class="side-title">领域分布 <span id="domainCount"></span></div>
+    <div id="domains"></div>
+    <button id="status"><span data-icon="database"></span><span>本地知识库<small id="total">正在读取</small></span><span data-icon="chevron-right"></span></button>
+  </aside>
+  <main>
+    <header>
+      <button class="icon" id="toggle" title="切换侧栏" aria-label="切换侧栏"><span data-icon="panel-left"></span></button>
+      <strong id="pageTitle">语录检索</strong>
+      <span id="engine">连接中</span>
+      <button class="icon" id="options" title="提问包设置" aria-label="提问包设置"><span data-icon="settings-2"></span></button>
+    </header>
+    <div class="workspace">
+      <section id="search" hidden>
+        <div class="heading"><h1>检索工作台</h1><button class="quiet" id="clear"><span data-icon="square-pen"></span>新提问</button></div>
+        <div id="modes" class="segments" role="group" aria-label="检索模式" hidden>
+          <button data-mode="local" aria-pressed="true">快速</button>
+          <button data-mode="max" aria-pressed="false">精度 Max</button>
+        </div>
+        <form id="composer">
+          <textarea id="question" rows="2" placeholder="输入问题，检索相关原话…" aria-label="问题" maxlength="4096" required></textarea>
+          <textarea id="context" rows="2" placeholder="补充你的目标、限制或当前情况…" aria-label="补充背景" maxlength="32000" hidden></textarea>
+          <div id="filters" hidden>
+            <div id="kinds" class="checks"></div><div id="times" class="checks"></div>
+            <label>起始日期 <input id="since" type="date"></label>
+            <label>召回条数 <input id="limit" type="number" min="1" max="20" value="8" required></label>
+          </div>
+          <div class="toolbar">
+            <button type="button" class="quiet" id="addContext"><span data-icon="plus"></span>背景</button>
+            <button type="button" class="quiet" id="filter"><span data-icon="sliders-horizontal"></span>筛选</button>
+            <button type="submit" id="submit" class="primary"><span data-icon="search"></span><span id="submitLabel" aria-live="polite">检索语录</span></button>
+          </div>
+        </form>
+        <div id="activeDomains"></div>
+        <div id="suggestions">
+          <div class="heading"><h2>探索问题</h2><button class="quiet" id="refresh"><span data-icon="refresh-cw"></span>换一组</button></div>
+          <div id="prompts"></div>
+        </div>
+        <div id="results" hidden>
+          <div class="heading"><h2>相关原话 <small id="stats"></small></h2><button class="secondary" id="generate"><span data-icon="file-text"></span>生成提问包</button></div>
+          <div id="quotes"></div>
+        </div>
+      </section>
+      <section id="history" hidden>
+        <div class="heading"><h1>生成历史</h1><small id="historyCount"></small></div>
+        <div id="records"></div>
+      </section>
+      <section id="report" hidden>
+        <div class="heading"><h1>检索表现对比</h1><a class="secondary" href="/static/comparison.json" download="HYMY-对照评测.json"><span data-icon="download"></span>导出报告</a></div>
+        <div id="scope"></div>
+        <div class="segments" id="comparisonMode" role="group" aria-label="对照版本" hidden>
+          <button data-comparison="max">Max 与快速版</button>
+          <button data-comparison="local">快速版与旧版</button>
+        </div>
+        <div id="metrics"></div>
+        <div class="heading map-title"><h2>命中分布</h2><div class="legend"><span>首条命中</span><span>第 2–8 条</span><span>未命中</span></div></div>
+        <div id="chart"></div>
+        <div id="detail" aria-live="polite"></div>
+        <div class="heading"><h2>逐题对照</h2><select id="outcome" aria-label="名次变化"><option value="all">全部问题</option><option value="up">排名提升</option><option value="down">排名下降</option><option value="miss">新版未命中</option></select></div>
+        <table><thead><tr><th>问题</th><th id="beforeLabel">旧版排名</th><th id="afterLabel">新版排名</th><th>变化</th></tr></thead><tbody id="comparisons"></tbody></table>
+      </section>
+    </div>
+  </main>
+  <dialog id="dialog"><div class="heading"><h2 id="title"></h2><button id="close" class="icon" aria-label="关闭" title="关闭"><span data-icon="x"></span></button></div>
+    <pre id="preview"></pre>
+    <div id="settings" hidden>
+      <label>人设文件<input id="persona" required list="personas" value="meta_thinking.md"><datalist id="personas"></datalist></label>
+      <label>预估 token 上限（0 为不限）<input id="budget" type="number" min="0" value="0"></label>
+    </div>
+    <div class="actions"><button id="copy" class="primary"><span data-icon="copy"></span>复制提问包</button><button class="primary" id="save">完成</button></div>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

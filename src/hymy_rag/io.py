@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterable
+from tempfile import NamedTemporaryFile
+from typing import Any, Iterable, Iterator, TextIO
 
 
 def read_json(path: Path) -> Any:
@@ -10,32 +12,55 @@ def read_json(path: Path) -> Any:
         return json.load(file)
 
 
-def write_json(path: Path, data: Any) -> None:
+@contextmanager
+def _atomic_writer(path: Path) -> Iterator[TextIO]:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = path.with_suffix(path.suffix + ".tmp")
-    with temp_path.open("w", encoding="utf-8") as file:
+    temp = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    temp_path = Path(temp.name)
+    try:
+        with temp as file:
+            yield file
+        temp_path.replace(path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def write_text(path: Path, text: str) -> None:
+    with _atomic_writer(path) as file:
+        file.write(text)
+
+
+def write_json(path: Path, data: Any) -> None:
+    with _atomic_writer(path) as file:
         json.dump(data, file, ensure_ascii=False, indent=2)
         file.write("\n")
-    temp_path.replace(path)
+
+
+def iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
+    if not path.exists():
+        return
+    with path.open("r", encoding="utf-8") as file:
+        for number, line in enumerate(file, start=1):
+            if not line.isspace():
+                try:
+                    yield json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise json.JSONDecodeError(f"{path}:{number}: {exc.msg}", line, exc.pos) from exc
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
+    return list(iter_jsonl(path))
+
+
+def count_jsonl(path: Path) -> int:
     if not path.exists():
-        return []
-    rows: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8") as file:
-        for line in file:
-            line = line.strip()
-            if line:
-                rows.append(json.loads(line))
-    return rows
+        return 0
+    with path.open("rb") as file:
+        return sum(not line.isspace() for line in file)
 
 
 def write_jsonl(path: Path, rows: Iterable[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = path.with_suffix(path.suffix + ".tmp")
-    with temp_path.open("w", encoding="utf-8") as file:
+    encoder = json.JSONEncoder(ensure_ascii=False)
+    with _atomic_writer(path) as file:
         for row in rows:
-            file.write(json.dumps(row, ensure_ascii=False))
-            file.write("\n")
-    temp_path.replace(path)
+            file.write(encoder.encode(row) + "\n")

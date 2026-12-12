@@ -3,11 +3,11 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from .config import FINAL_TOP_K, RETRIEVAL_BACKEND
+from .config import BACKENDS, DISTILL_DIR, FINAL_TOP_K, INDEX, PROCESSED, RETRIEVAL_BACKEND, ROOT, TAGGED
 from .cleaning import load_clean_quotes_report
-from .distill import export_domain_corpora, export_master_corpus
+from .distill import export_corpora
 from .io import write_jsonl
-from .package import PersonaPromptMissingError, build_prompt_package
+from .package import PersonaPromptMissingError, build_prompt_package, estimate_tokens
 from .search import build_index, search_index
 from .slang import write_slang_candidates
 from .status import build_status_report
@@ -19,13 +19,6 @@ from .tagging import (
     make_batches,
     run_tagging,
 )
-
-
-ROOT = Path(__file__).resolve().parents[2]
-PROCESSED = ROOT / "data" / "processed" / "quotes_clean.jsonl"
-TAGGED = ROOT / "data" / "processed" / "quotes_tagged.jsonl"
-INDEX = ROOT / "data" / "index" / "quotes_index.json"
-DISTILL_DIR = ROOT / "data" / "distill"
 
 
 def main() -> None:
@@ -55,8 +48,10 @@ def main() -> None:
     tagged.add_argument("paths", nargs="+", type=Path)
     tagged.add_argument("--force", action="store_true")
 
+    sub.add_parser("prepare-max", help="安装 Max 精排模型，复用本地语义索引")
     index = sub.add_parser("build-index")
-    index.add_argument("--backend", choices=["sparse", "vector"], default=RETRIEVAL_BACKEND)
+    index.add_argument("--backend", choices=BACKENDS, default=RETRIEVAL_BACKEND)
+    index.add_argument("--semantic", action=argparse.BooleanOptionalAction, help="local: 下载并启用中文语义模型，默认仅使用本机已有模型")
 
     persona = sub.add_parser("prepare-persona")
     persona.add_argument("--output-dir", type=Path, default=DISTILL_DIR)
@@ -72,7 +67,7 @@ def main() -> None:
     ask.add_argument("--output", type=Path, default=ROOT / "clipboard.md")
     ask.add_argument("--persona", default="meta_thinking.md")
     ask.add_argument("--max-tokens", type=int, default=0)
-    ask.add_argument("--backend", choices=["sparse", "vector"], default=RETRIEVAL_BACKEND)
+    ask.add_argument("--backend", choices=BACKENDS, default=RETRIEVAL_BACKEND)
 
     sub.add_parser("status")
 
@@ -84,6 +79,7 @@ def main() -> None:
     serve = sub.add_parser("serve")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
+    serve.add_argument("--max", action="store_true", help="准备精度 Max 模型和语义索引后启动")
 
     args = parser.parse_args()
     if args.command == "init":
@@ -105,7 +101,9 @@ def main() -> None:
             print("去重统计：")
             for reason, count in sorted(report.dedup_counts.items()):
                 print(f"- {reason}: {count}")
-        write_jsonl(PROCESSED, [quote.to_dict() for quote in report.quotes])
+        if not report.quotes:
+            raise SystemExit("没有可用语录，未覆盖现有语料。")
+        write_jsonl(PROCESSED, (quote.to_dict() for quote in report.quotes))
         print(
             f"共处理 {report.total_files} 个文件，成功 {report.successful_files}，跳过 {len(report.skipped_files)}\n"
             f"原始记录 {report.raw_rows} 条\n"
@@ -162,9 +160,25 @@ def main() -> None:
         except TaggedImportError as exc:
             raise SystemExit(str(exc))
         print(f"已导入 {result.count} 条打标语录，扫描 {result.files_found} 个文件，写入 {TAGGED}")
+    elif args.command == "prepare-max":
+        from .retrieval import precision
+
+        try:
+            precision.download_model()
+        except (OSError, ValueError) as exc:
+            raise SystemExit(str(exc)) from exc
+        print(f"精度 Max 精排模型已校验：{precision.MODEL}")
     elif args.command == "build-index":
-        report = build_index(TAGGED, INDEX, backend=args.backend)
-        if report.backend == "vector":
+        if args.semantic is not None and args.backend != "local":
+            index.error("--semantic/--no-semantic 仅适用于 local")
+        try:
+            report = build_index(TAGGED, INDEX, backend=args.backend, semantic=args.semantic)
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise SystemExit(str(exc)) from exc
+        if report.backend in ("local", "max"):
+            print(f"{report.collection_name}：已索引 {report.quote_count:,} 条语录，"
+                  f"耗时 {report.elapsed_seconds:.2f} 秒，磁盘 {report.disk_usage_bytes / 1048576:.1f} MiB")
+        elif report.backend == "vector":
             print(
                 f"已构建 vector 索引\n"
                 f"- device: {report.device}\n"
@@ -179,10 +193,11 @@ def main() -> None:
         else:
             print(f"已构建 {report.indexed_count} 条语录的 sparse 本地索引")
     elif args.command == "prepare-persona":
-        domain_count = export_domain_corpora(TAGGED, args.output_dir)
-        master_count = export_master_corpus(TAGGED, args.output_dir / "_master.md")
+        domain_count, master_count = export_corpora(TAGGED, args.output_dir)
         print(f"已导出 {domain_count} 个领域语料文件，并汇总 {master_count} 条长期资产语录")
     elif args.command == "ask":
+        if not args.question.strip() or args.top_k < 1 or args.max_tokens < 0:
+            ask.error("请提供问题，top-k 必须为正数，max-tokens 不能为负数。")
         domain_filters = [item.strip() for item in (args.domains or "").split(",") if item.strip()]
         results = search_index(
             INDEX,
@@ -193,6 +208,7 @@ def main() -> None:
             date_from=args.date_from,
             preferred_time_sensitivity=args.prefer_time_sensitivity,
             backend=args.backend,
+            context=args.context,
         )
         _print_results(results)
         try:
@@ -206,9 +222,9 @@ def main() -> None:
                 persona_name=args.persona,
                 max_tokens=args.max_tokens,
             )
-        except PersonaPromptMissingError as exc:
+        except (PersonaPromptMissingError, ValueError) as exc:
             raise SystemExit(str(exc))
-        token_estimate = max(1, len(package) // 2)
+        token_estimate = estimate_tokens(package)
         print(f"已写入 {args.output}，共 {len(package)} 字，预估 {token_estimate} tokens")
     elif args.command == "status":
         report = build_status_report(
@@ -228,7 +244,21 @@ def main() -> None:
 
         import uvicorn
 
-        uvicorn.run(create_app(), host=args.host, port=args.port, log_level="info")
+        if args.max:
+            from .retrieval import encoder, local, precision
+
+            try:
+                print(f"精度 Max · {precision.device_label()}", flush=True)
+                if not local.index_info(INDEX)[1]:
+                    build_index(TAGGED, INDEX, backend="max")
+                else:
+                    encoder.download_model()
+                    precision.download_model()
+                if not precision.installed():
+                    raise RuntimeError('请安装完整精排依赖：pip install -e ".[max]"')
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise SystemExit(str(exc)) from exc
+        uvicorn.run(create_app(default_max=args.max), host=args.host, port=args.port, log_level="info")
 
 
 def _init() -> None:
@@ -259,6 +289,9 @@ def _print_results(results: list[dict[str, object]]) -> None:
         print(
             f"{index}. {row.get('source_id', row.get('id', ''))} | {row.get('date', 'unknown')} | "
             f"{domains or '-'} | {row.get('type', 'unknown')} | "
+            f"field={row.get('field', '-')} | "
+            f"dense={row.get('dense_score', '-')} | "
+            f"sparse={row.get('sparse_score', '-')} | "
             f"recall={row.get('score', 0)} | "
             f"rerank={rerank_score if rerank_score is not None else '-'}"
         )

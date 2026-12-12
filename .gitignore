@@ -1,6 +1,7 @@
 __pycache__/
 .pytest_cache/
 .venv/
+.venv-max-*/
 .env
 .DS_Store
 data/raw/*.json
@@ -36,3 +37,5 @@ stage4_build_sparse.log
 stage4_sparse_*.txt
 stage4_vector_*.txt
 data/web_history.json
+data/index/*.sqlite3*
+data/index/*.vector.json

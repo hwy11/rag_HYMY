@@ -5,17 +5,23 @@ description = "Local RAG pipeline for HYMY quote knowledge base"
 requires-python = ">=3.10"
 dependencies = [
   "fastapi>=0.116,<1.0",
+  "pydantic>=2.7,<3",
   "uvicorn>=0.35,<1.0",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "httpx>=0.28,<1"]
+semantic = ["numpy>=1.26,<3", "onnxruntime>=1.22,<2", "tokenizers>=0.21,<1"]
+max = ["hymy-rag[semantic]", "torch>=2.6", "transformers>=4.56,<6", "safetensors>=0.4"]
 rag = [
   "FlagEmbedding>=1.3.0",
   "qdrant-client>=1.12.0",
-  "torch>=2.0.0",
+  "torch>=2.6.0",
   "tqdm>=4.66.0",
 ]
+
+[tool.setuptools.package-data]
+hymy_rag = ["static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

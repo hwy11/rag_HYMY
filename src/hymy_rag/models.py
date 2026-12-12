@@ -1,7 +1,27 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from hashlib import blake2b
 from typing import Any
+
+
+class QuoteIds:
+    def __init__(self) -> None:
+        self._entries: dict[str, tuple[str, str]] = {}
+
+    def add(self, quote_id: str, content: str, question: str) -> str | None:
+        identity = (content, question)
+        if not quote_id or quote_id in self._entries:
+            if self._entries.get(quote_id) == identity:
+                return None
+            digest = blake2b(f"{content}\0{question}".encode(), digest_size=8).hexdigest()
+            quote_id = f"{quote_id or 'quote'}~{digest}"
+            if quote_id in self._entries:
+                if self._entries[quote_id] == identity:
+                    return None
+                raise ValueError(f"无法区分重复语录 id={quote_id}")
+        self._entries[quote_id] = identity
+        return quote_id
 
 
 @dataclass
@@ -49,12 +69,14 @@ class TaggedQuote:
         content = str(row.get("content") or "").strip()
         if not content:
             raise ValueError("tagged quote content is empty")
+        quote_id = str(row["id"]) if row.get("id") is not None else ""
+        source_id = str(row["source_id"]) if row.get("source_id") is not None else ""
         return cls(
-            id=str(row.get("id") or row.get("source_id") or ""),
-            source_id=str(row.get("source_id") or row.get("id") or ""),
+            id=quote_id or source_id,
+            source_id=source_id or quote_id,
             date=str(row.get("date") or "unknown"),
             type_origin=str(row.get("type_origin") or "reply"),
-            source_question=str(row.get("source_question") or ""),
+            source_question=str(row.get("source_question") or row.get("trigger") or "").strip(),
             content=content,
             domains=_as_str_list(row.get("domains")),
             type=str(row.get("type") or "unknown"),

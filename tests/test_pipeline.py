@@ -81,8 +81,8 @@ class PipelineTest(unittest.TestCase):
             index_path = tmp_path / "index.json"
             result = import_tagged([ROOT / "data" / "tagged" / "example_tagged.json"], tagged_path)
             self.assertEqual(result.count, 1)
-            build_index(tagged_path, index_path)
-            results = search_index(index_path, "工作选择 高考工厂", top_k=5)
+            build_index(tagged_path, index_path, backend="sparse")
+            results = search_index(index_path, "工作选择 高考工厂", top_k=5, backend="sparse")
             self.assertTrue(results)
             self.assertEqual(results[0]["source_id"], "1")
             filtered = search_index(
@@ -92,6 +92,7 @@ class PipelineTest(unittest.TestCase):
                 domains=["职业"],
                 quote_types=["方法论"],
                 time_sensitivities=["中期"],
+                backend="sparse",
             )
             self.assertEqual(len(filtered), 1)
             missing = search_index(
@@ -99,6 +100,7 @@ class PipelineTest(unittest.TestCase):
                 "工作选择 高考工厂",
                 top_k=5,
                 domains=["投资"],
+                backend="sparse",
             )
             self.assertFalse(missing)
 

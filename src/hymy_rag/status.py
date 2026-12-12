@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .io import read_jsonl
+from .config import RETRIEVAL_BACKEND
+from .io import count_jsonl
+from .retrieval.local import index_info
 
 
 def build_status_report(
@@ -13,19 +15,21 @@ def build_status_report(
     index_path: Path,
     persona_dir: Path,
     distill_dir: Path,
+    *, index_count: int | None = None,
 ) -> str:
     raw_files = sorted(path for path in raw_dir.rglob("*.json") if path.is_file()) if raw_dir.exists() else []
-    clean_count = len(read_jsonl(processed_path))
-    tagged_count = len(read_jsonl(tagged_path))
+    clean_count = count_jsonl(processed_path)
+    tagged_count = count_jsonl(tagged_path)
     persona_files = sorted(path for path in persona_dir.glob("*.md") if path.is_file()) if persona_dir.exists() else []
     distill_files = sorted(path for path in distill_dir.glob("*.md") if path.is_file()) if distill_dir.exists() else []
-    index_count = _index_doc_count(index_path)
+    if index_count is None:
+        index_count = _index_doc_count(index_path)
 
     lines = [
         f"原始 JSON 文件：{len(raw_files)}",
         f"清洗后语录：{clean_count}",
         f"已打标语录：{tagged_count}",
-        f"本地索引条目：{index_count}",
+        f"本地索引条目：{index_count} ({RETRIEVAL_BACKEND})",
         f"领域蒸馏语料：{len(distill_files)}",
         f"Persona 文档：{len(persona_files)}",
         "",
@@ -36,10 +40,16 @@ def build_status_report(
 
 
 def _index_doc_count(index_path: Path) -> int:
+    if RETRIEVAL_BACKEND in ("local", "max"):
+        return index_info(index_path)[0]
+    if RETRIEVAL_BACKEND == "vector" and index_path.with_suffix(".vector.json").exists():
+        index_path = index_path.with_suffix(".vector.json")
     if not index_path.exists():
         return 0
     payload = json.loads(index_path.read_text(encoding="utf-8"))
     if isinstance(payload, dict):
+        if payload.get("backend", "sparse") != RETRIEVAL_BACKEND:
+            return 0
         if isinstance(payload.get("quote_count"), int):
             return int(payload["quote_count"])
         for key in ("docs", "records", "items"):

@@ -2,9 +2,47 @@
 
 本项目把多份 JSON 语录资料处理成一个本地可检索知识库，并生成可直接复制到 Claude/GPT/Gemini 网页版的提问包。
 
-默认流程不依赖外部服务：先清洗原始 JSON，再导出 AI 打标批次，导入打标结果，构建本地检索索引，整理思维 DNA 蒸馏语料，最后按问题生成 `clipboard.md`。
+默认查询不依赖外部服务。中文全文索引和本地向量联合检索，保留原问题、回答和跨批次唯一出处。检索只读；生成提问包才会写入 `clipboard.md`。
+
+## 精度 Max：Mac 和 Windows
+
+在包含语料的项目根目录安装好 [uv](https://docs.astral.sh/uv/getting-started/installation/) 后，两边使用同一个启动命令：
+
+```bash
+uv run --no-project --python 3.12 scripts/start_max.py
+```
+
+打开 [精度 Max 工作台](http://127.0.0.1:8766/) 或 [查看与快速版的对比](http://127.0.0.1:8766/#report)。已配置 Python 3 的电脑也可用 `python scripts/start_max.py`。初次运行会新建独立的 `.venv-max-系统-架构` 环境，安装依赖，再下载并校验缺少的模型（约 1.2 GB，不含 PyTorch）；后续查询无需联网。已有混合索引直接复用，没有则从 `data/processed/quotes_tagged.jsonl` 建库。重启后浏览器内可切回快速模式。
+
+- Mac：Apple Silicon 优先用 MPS。Windows x64：先更新 NVIDIA 驱动，uv 按本机驱动选择适配的 PyTorch，运行时优先用 CUDA。均不可用时自动使用 CPU。加速的是 **Qwen3 精排**，前面的 FTS5 和 ONNX 召回仍在 CPU 上执行。
+- 需要明确验证显卡时在启动命令后加 `--device cuda` 或 `--device mps`，对应设备不可用就会报错。更换驱动或需要重装依赖时加 `--install`。Windows 上可通过 `UV_TORCH_BACKEND` 指定匹配驱动的 wheel，例如 PowerShell 的 `$env:UV_TORCH_BACKEND='cu128'`，再加 `--install --device cuda`。不要仅凭显卡品牌选择版本。
+- 启动日志与实际结果会显示运行设备。CUDA 根据可用显存调整每批条数，显存不足时减半重试，单条仍放不下才报错。可设置 `HYMY_MAX_BATCH_SIZE` 控制批大小；该值不改变候选总数。`HYMY_DEVICE=auto|cuda|mps|cpu` 也适用于 CLI。
+- 迁移时保留代码、`data/processed/`、`prompts/` 和 `persona/`。要离线复用，可在停止写入后迁移 `data/index/quotes_index.sqlite3` 和 `models/`，不用迁移 `.venv*`。这些模型与 SQLite 索引不纳入 Git；首次装运行依赖仍需联网或准备好本机安装包缓存。更新语料后务必重新建库。
+
+已有虚拟环境可直接 `python -m pip install -e ".[max]"`（Windows 需确保安装的是适配的 CUDA 版 PyTorch）。已有语义索引时用 `python -m hymy_rag prepare-max` 下载精排模型；从头建库用 `python -m hymy_rag build-index --backend max`。命令行查询：
+
+```bash
+python -m hymy_rag ask "第一份工作怎么选？" --backend max --context "刚毕业，希望保留深造机会"
+python -m hymy_rag serve --max --port 8766
+```
 
 ## 快速开始
+
+已有 `data/processed/quotes_tagged.jsonl` 时，**不用重新导入示例数据**。在仓库根目录运行：
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e ".[semantic,dev]"
+python -m hymy_rag build-index --semantic
+python -m hymy_rag serve
+```
+
+打开 [工作台](http://127.0.0.1:8765/) 或 [检索评测](http://127.0.0.1:8765/#report)。首次 `--semantic` 从 Hugging Face 下载约 24 MB 的 INT8 模型与分词器到 `models/bge-small-zh-v1.5/`，校验 SHA-256；查询、重排与生成提问包均在本地进行。纯离线安装可用 `pip install -e .`、`python -m hymy_rag build-index --no-semantic`，要求 Python 自带 SQLite FTS5。若使用自己的 Python，建议 3.11 以上并确认所选可选依赖有对应平台的 wheel。
+
+## 从空库开始
+
+下列示例面向新库。`ingest` 和 `import-tagged` 是全量替换，已有语料时不要用示例覆盖。
 
 ```bash
 python3 -m hymy_rag init
@@ -20,10 +58,15 @@ python3 -m hymy_rag ask "我该怎么选择工作？"
 
 ## 检索后端
 
-当前支持两种检索 backend：
+当前支持四种检索 backend，`--backend` 可覆盖 `HYMY_RETRIEVAL_BACKEND`：
 
-- `sparse`：旧版本地 JSON 稀疏检索，零额外模型依赖，适合快速对照和兜底。
-- `vector`：新版 `BGE-M3 dense+sparse + Qdrant + reranker-v2-m3` 混合检索，默认 backend，也是推荐方案。
+- `max`：与 `local` 共用混合索引，扩大候选池并对最多 64 条常规候选做 Qwen3 联合精排，补充背景时最多再加入 24 条。没有语义索引或缺少模型时不会悄悄降级为快速版。
+
+- `local`（默认）：SQLite FTS5 字段加权 BM25。建库时若模型已经安装则联合 BGE-small-zh-v1.5 INT8 检索；`--semantic` 显式下载并启用，`--no-semantic` 强制关闭。索引位于 `data/index/quotes_index.sqlite3`。查询不联网，模型版本不符或缺失时明确提示重建。
+- `sparse`：旧版本地 JSON TF-IDF 检索，保留原 `data/index/quotes_index.json` 作对照。
+- `vector`：可选 `BGE-M3 dense+sparse + Qdrant + reranker-v2-m3` 混合检索。重建时写 `data/index/quotes_index.vector.json` 与 `data/qdrant_db/`，不覆盖前两个索引。模型与 local 不共用。
+
+导入标签后请为要使用的后端重新建库。重建 `local` 在同一文件系统完成临时索引后原子替换。`status` 和 `serve` 使用环境变量选择的后端。`local` 直接查旧 JSON 前需先运行一次 `build-index`。
 
 首次安装向量检索依赖：
 
@@ -48,10 +91,7 @@ python3 -m hymy_rag ask "我该怎么选择工作？" --backend vector
 
 Mac 上当前也可以直接运行 `vector` backend。程序会自动按 `cuda > mps > cpu` 选择设备；如果是 Apple Silicon，默认会优先使用 `mps`，并把默认编码 batch 调低到更稳的 `8`，避免一上来就把显存打满。需要更激进或更保守时，可以手动设置 `HYMY_ENCODE_BATCH_SIZE`。
 
-两者差异可以粗略理解成：
-
-- `sparse` 更依赖关键词命中，适合问题和回答措辞接近的语料。
-- `vector` 能处理“原回答没有复述问题关键词”的情况，尤其适合 HYMY 这种答法跳跃、靠 trigger 才能理解上下文的语料。
+见 [设计决策与资料](DECISIONS.md) 和 [评测说明](data/eval/README.md)。
 
 ## 目录
 
@@ -82,7 +122,7 @@ clipboard.md           每次提问生成的复制粘贴包
 ]
 ```
 
-`answer` 为空的记录会默认跳过，因为它还不是可沉淀的知识；需要保留时可用 `--keep-empty-answer`。
+普通问答中 `answer` 为空的记录会默认跳过；需要保留时可用 `--keep-empty-answer`。采集格式中无回答的原帖可按 `original_post` 入库。`source_id` 可能跨批次重复；引用或评测请用 `id`。同 ID 不同内容的记录会追加 `~` 和确定性摘要，重复导出不再重复计入。
 
 `ingest` 和 `import-tagged` 都支持直接传目录，会自动递归读取里面的全部 `.json` 文件。
 
@@ -145,6 +185,7 @@ python3 -m hymy_rag ask "我现在该不该继续加仓？" --domains 投资,搞
 
 ```bash
 python3 -m unittest discover -s tests
+python3 scripts/run_retrieval_eval.py --backend local --eval-file data/eval/retrieval_eval_proxy.json --summary
 ```
 
 ## 如何启动 Web UI
@@ -159,4 +200,6 @@ python3 -m hymy_rag serve
 
 默认地址是 `http://127.0.0.1:8765`。
 
-页面里可以直接填写问题、上下文、persona 文件名和多选过滤条件，然后一键生成。生成结果会同时显示在页面上，并继续写入根目录下的 `clipboard.md`。
+左侧领域支持多选，筛选栏可限定日期、类型、时效与条数；右上角设置人设文件和估算 token 预算。`POST /api/search` 只读，`POST /api/generate` 生成 Markdown 并更新 `clipboard.md` 和本机最近 20 次生成记录。请求体支持 `backend: "max"` 或 `backend: "local"`。快速版只把背景放入提问包，Max 同时将背景用于补充召回和精排。预算按约 2 个字符/token 估算，不等同于目标模型的 tokenizer。
+
+前端资源和 Lucide 图标随包分发，无需启动 Node 服务。维护图标时使用 `lucide@1.91.0`，运行 `node scripts/lucide-icons.mjs` 重新生成本地 sprite 和授权文件。独立 `hymy/` 采集器仍使用其原有入口，查询工作台不需要提供采集凭据。

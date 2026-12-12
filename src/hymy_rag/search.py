@@ -6,34 +6,61 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
+from time import perf_counter
 from typing import Any
 
 from .config import RETRIEVAL_BACKEND
 from .io import read_jsonl, write_json
 from .models import TaggedQuote
-from .retrieval.vector_backend import SearchFilters, VectorBackend
+from .retrieval import local
 
 
 TOKEN_RE = re.compile(r"[a-zA-Z0-9]+|[\u4e00-\u9fff]")
-_VECTOR_BACKEND: VectorBackend | None = None
+_VECTOR_BACKEND: object | None = None
+_VECTOR_LOCK = Lock()
 
 
 @dataclass(slots=True)
 class BuildIndexReport:
+    """
+    通用建库报告。
+    不管底层是走 sparse (纯文本字面量) 还是 vector (神经网络向量)，
+    都会统一包装成这个报告对象返回给上层 (CLI)。
+    """
     backend: str
-    indexed_count: int
-    quote_count: int
-    point_count: int
-    elapsed_seconds: float = 0.0
-    points_per_second: float = 0.0
-    peak_vram_bytes: int = 0
-    disk_usage_bytes: int = 0
-    device: str = "cpu"
-    collection_name: str | None = None
+    indexed_count: int          # 成功索引的条目数
+    quote_count: int            # 原始语录（被包含在内的）数量
+    point_count: int            # 实际生成的切分点数量（用于 vector 存储）
+    elapsed_seconds: float = 0.0 # 耗时（秒）
+    points_per_second: float = 0.0 # 每秒处理点数（速度指标）
+    peak_vram_bytes: int = 0    # 显存消耗峰值
+    disk_usage_bytes: int = 0   # 磁盘占用大小
+    device: str = "cpu"         # 使用的计算设备
+    collection_name: str | None = None # 如果是 vector，对应的集合名
 
 
-def build_index(tagged_path: Path, index_path: Path, backend: str | None = None) -> BuildIndexReport:
+def build_index(
+    tagged_path: Path, index_path: Path, backend: str | None = None, *, semantic: bool | None = None,
+) -> BuildIndexReport:
     selected_backend = (backend or RETRIEVAL_BACKEND).lower()
+    if selected_backend in ("local", "max"):
+        start = perf_counter()
+        if selected_backend == "max":
+            from .retrieval import precision
+
+            if semantic is False:
+                raise ValueError("精度 Max 需要语义索引")
+            precision.download_model()
+            semantic = True
+        count, model = local.build(tagged_path, index_path, semantic)
+        elapsed = perf_counter() - start
+        return BuildIndexReport(
+            backend=selected_backend, indexed_count=count, quote_count=count, point_count=count,
+            elapsed_seconds=elapsed, points_per_second=count / elapsed,
+            disk_usage_bytes=local.local_path(index_path).stat().st_size,
+            collection_name="FTS5 + BGE INT8" if model else "FTS5",
+        )
     if selected_backend == "sparse":
         rows = read_jsonl(tagged_path)
         docs = [TaggedQuote.from_dict(row) for row in rows]
@@ -65,7 +92,7 @@ def build_index(tagged_path: Path, index_path: Path, backend: str | None = None)
     rows = read_jsonl(tagged_path)
     vector_report = _get_vector_backend().rebuild_index(rows)
     write_json(
-        index_path,
+        index_path.with_suffix(".vector.json"),
         {
             "backend": "vector",
             "quote_count": vector_report.quote_count,
@@ -105,25 +132,52 @@ def search_index(
     time_sensitivities: list[str] | None = None,
     preferred_time_sensitivity: str | None = None,
     backend: str | None = None,
+    context: str = "",
 ) -> list[dict[str, Any]]:
     selected_backend = (backend or RETRIEVAL_BACKEND).lower()
+    query = query.strip()
+    if not query or top_k <= 0:
+        return []
+    domains = domains or ([domain] if domain else [])
+    quote_types = quote_types or ([quote_type] if quote_type else [])
+    if selected_backend == "max":
+        from .retrieval import precision
+
+        if not local.index_info(index_path)[1]:
+            raise RuntimeError("精度 Max 需要语义索引，请运行 python -m hymy_rag build-index --backend max")
+        filters = (domains, quote_types, time_sensitivities or [], date_from, preferred_time_sensitivity)
+        pool = max(top_k, precision.POOL)
+        candidates = local.search(index_path, query, pool * 2, *filters)[:pool]
+        if context.strip():
+            extended = local.search(index_path, query + "\n" + context.strip()[:320], pool, *filters)
+            seen = {row["id"] for row in candidates}
+            candidates.extend(row for row in extended[:24] if row["id"] not in seen)
+        return precision.rerank(query, candidates, top_k, context)
+    if selected_backend == "local":
+        return local.search(index_path, query, top_k, domains, quote_types, time_sensitivities or [],
+                            date_from, preferred_time_sensitivity)
     if selected_backend == "vector":
         return _get_vector_backend().search(
             query=query,
             top_k=top_k,
-            filters=SearchFilters(
-                domains=domains or ([] if not domain else [domain]),
-                quote_types=quote_types or ([] if not quote_type else [quote_type]),
+            filters=_search_filters(
+                domains=domains,
+                quote_types=quote_types,
                 date_from=date_from,
                 time_sensitivities=time_sensitivities or [],
+                preferred_time_sensitivity=preferred_time_sensitivity,
             ),
         )
 
+    if selected_backend != "sparse":
+        raise ValueError(f"Unsupported backend: {selected_backend}")
     payload = json.loads(index_path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or "idf" not in payload:
+        raise ValueError("缺少 sparse 索引，请运行 build-index --backend sparse")
     idf: dict[str, float] = payload["idf"]
     query_vector = _vectorize(_tokenize(query), idf)
-    allowed_domains = set(domains or ([] if not domain else [domain]))
-    allowed_types = set(quote_types or ([] if not quote_type else [quote_type]))
+    allowed_domains = set(domains)
+    allowed_types = set(quote_types)
     allowed_time_sensitivities = set(time_sensitivities or [])
     scored: list[tuple[float, dict[str, Any]]] = []
     for doc, vector in zip(payload["docs"], payload["vectors"]):
@@ -144,6 +198,9 @@ def search_index(
 
 
 def _search_text(doc: TaggedQuote) -> str:
+    """
+    (仅用于 sparse 后端) 将一条语料的多个字段（正文、领域、原问题）拼成一段大文本，方便后续分词
+    """
     parts = [
         doc.content,
         " ".join(doc.domains),
@@ -153,6 +210,10 @@ def _search_text(doc: TaggedQuote) -> str:
 
 
 def _tokenize(text: str) -> list[str]:
+    """
+    (仅用于 sparse 后端) 简易分词器：
+    提取英文/数字单词，并且对中文部分做 2-gram 和 3-gram 的滑动切分
+    """
     basic = TOKEN_RE.findall(text.lower())
     compact = "".join(ch for ch in text if "\u4e00" <= ch <= "\u9fff")
     grams: list[str] = []
@@ -162,6 +223,9 @@ def _tokenize(text: str) -> list[str]:
 
 
 def _vectorize(tokens: list[str], idf: dict[str, float]) -> dict[str, float]:
+    """
+    (仅用于 sparse 后端) 根据 TF-IDF 算法，把分词结果变成一个简单的字面量频率向量，并归一化
+    """
     counts = Counter(token for token in tokens if token in idf)
     if not counts:
         return {}
@@ -172,6 +236,9 @@ def _vectorize(tokens: list[str], idf: dict[str, float]) -> dict[str, float]:
 
 
 def _cosine(left: dict[str, float], right: dict[str, float]) -> float:
+    """
+    (仅用于 sparse 后端) 计算两个纯文本向量的余弦相似度
+    """
     if len(left) > len(right):
         left, right = right, left
     return sum(value * right.get(token, 0.0) for token, value in left.items())
@@ -191,8 +258,17 @@ def _time_sensitivity_bonus(doc: dict[str, Any], preferred: str | None) -> float
     return 0.05 if doc.get("time_sensitivity") == preferred else 0.0
 
 
-def _get_vector_backend() -> VectorBackend:
+def _get_vector_backend() -> object:
     global _VECTOR_BACKEND
-    if _VECTOR_BACKEND is None:
-        _VECTOR_BACKEND = VectorBackend()
+    with _VECTOR_LOCK:
+        if _VECTOR_BACKEND is None:
+            from .retrieval.vector_backend import VectorBackend
+
+            _VECTOR_BACKEND = VectorBackend()
     return _VECTOR_BACKEND
+
+
+def _search_filters(**kwargs: Any) -> object:
+    from .retrieval.vector_backend import SearchFilters
+
+    return SearchFilters(**kwargs)
