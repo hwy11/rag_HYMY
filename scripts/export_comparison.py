@@ -24,16 +24,16 @@ def main() -> None:
         rows = report["queries"]
         if report["backend"] != backend or report["top_k"] != 8 or report["use_domains"] or report["labelled"] != len(rows):
             parser.error(f"需要未使用领域过滤、全部标注且 top-k 为 8 的 {backend} 报告。")
-        keys = [(row["id"], row["query"], row["ideal_ids"]) for row in rows]
+        keys = [(row["id"], row["query"], row.get("context", ""), row["ideal_ids"]) for row in rows]
         if cases and cases != keys:
-            parser.error("两次评测的题目、标签或顺序不一致。")
+            parser.error("两次评测的题目、背景、标签或顺序不一致。")
         cases = keys
         result[backend] = {
             "metrics": {key: round(value, 6) for key, value in report["metrics"].items()},
             "latency": {key: round(value, 3) for key, value in report["latency_ms"].items()},
             "ranks": [row["first_hit_rank"] for row in rows],
         }
-    result["queries"] = [question for _, question, _ in cases]
+    result["queries"] = [question for _, question, _, _ in cases]
     args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 

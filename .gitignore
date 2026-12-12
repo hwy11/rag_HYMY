@@ -37,5 +37,6 @@ stage4_build_sparse.log
 stage4_sparse_*.txt
 stage4_vector_*.txt
 data/web_history.json
+data/web_history.json.lock
 data/index/*.sqlite3*
 data/index/*.vector.json

@@ -6,6 +6,8 @@
 
 ## 精度 Max：Mac 和 Windows
 
+支持 Apple Silicon Mac（原生 arm64 Python）及 Windows x64。旧版 `quotes_index.json` 使用 Git LFS，Max 不依赖此文件。新机器可用 `git -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false clone https://github.com/hwy11/rag_HYMY.git` 跳过旧索引下载。需要旧版对比时再执行 `git lfs pull`。
+
 在包含语料的项目根目录安装好 [uv](https://docs.astral.sh/uv/getting-started/installation/) 后，两边使用同一个启动命令：
 
 ```bash
@@ -153,6 +155,65 @@ python3 -m hymy_rag status
 
 `prompts/distill_domain_prompt.md` 和 `prompts/distill_master_prompt.md` 是你手动蒸馏时参考的提示词，不会自动替你生成 persona。
 
+## 追加新语料（增量更新）
+
+前三步适用于所有后端。第四步仅适用于 `vector`；快速版可执行 `python -m hymy_rag build-index --backend local`，Max 可以重新运行启动命令，启动时自动按语料指纹判断是否重建。旧索引没有指纹时也会重建。
+
+**第一步：清洗并合并进已有语料**
+
+把新文件放进 `data/raw/`，用 `--append` 合并进 `data/processed/quotes_clean.jsonl`（按语录 `id` 去重，同 id 以新数据为准）：
+
+```bash
+python3 -m hymy_rag ingest data/raw/新批次.json --append
+```
+
+**第二步：只给新语录生成打标批次**
+
+`--skip-existing` 会跳过已经打标过的 id：
+
+```bash
+python3 -m hymy_rag make-tag-batches --skip-existing
+```
+
+把 `data/tagging_batches/` 里新生成的批次发给模型打标，结果放进 `data/tagged/`。
+
+**第三步：合并打标结果**
+
+用 `--merge` 把新打标结果并入 `data/processed/quotes_tagged.jsonl`：
+
+```bash
+python3 -m hymy_rag import-tagged data/tagged/新批次_tagged.json --merge
+```
+
+**第四步：增量写入向量库**
+
+只编码尚未入库的新语录，往 Qdrant 里追加，不删除旧向量：
+
+```bash
+python3 -m hymy_rag build-index --backend vector --incremental
+```
+
+（可选）如果也想更新按领域整理的 Markdown 档案：
+
+```bash
+python3 -m hymy_rag prepare-persona
+```
+
+**什么时候还要全量 `build-index`？**
+
+下面这些情况不要用 `--incremental`，直接全量重建：
+
+- 换了 embedding / reranker 模型
+- 同一 ID 的内容、标签或原问题有修改，或语录被删除
+- 改过检索建库策略（例如 trigger 权重、索引字段）
+- 怀疑索引和语料不一致，想从头对齐一遍
+
+```bash
+python3 -m hymy_rag build-index --backend vector
+```
+
+**注意：** 增量依赖稳定的语录 `id`（默认是 `文件名-原始id`）。同 id 重复导入会覆盖旧记录，不会无限堆重复项。第一次启用增量前，如果索引是很早以前建的，建议先全量 `build-index` 一次，再开始用 `--incremental`。
+
 ## 两条路径
 
 路径 A（RAG）：`data/distill/*.md` 是按领域整理的原话档案，提问时可以按领域过滤检索相关原话。
@@ -203,3 +264,5 @@ python3 -m hymy_rag serve
 左侧领域支持多选，筛选栏可限定日期、类型、时效与条数；右上角设置人设文件和估算 token 预算。`POST /api/search` 只读，`POST /api/generate` 生成 Markdown 并更新 `clipboard.md` 和本机最近 20 次生成记录。请求体支持 `backend: "max"` 或 `backend: "local"`。快速版只把背景放入提问包，Max 同时将背景用于补充召回和精排。预算按约 2 个字符/token 估算，不等同于目标模型的 tokenizer。
 
 前端资源和 Lucide 图标随包分发，无需启动 Node 服务。维护图标时使用 `lucide@1.91.0`，运行 `node scripts/lucide-icons.mjs` 重新生成本地 sprite 和授权文件。独立 `hymy/` 采集器仍使用其原有入口，查询工作台不需要提供采集凭据。
+
+Max 对超过 240 字的背景优先选取限制条件、数字和与问题相关的片段，生成提问包仍使用完整背景。模型下载可显式设置 HTTPS 的 `HF_ENDPOINT`，不会跳过文件摘要校验。工作台仅供本机使用，未提供多人鉴权，请不要直接暴露到公网；本地历史 `data/web_history.json` 不再纳入 Git。

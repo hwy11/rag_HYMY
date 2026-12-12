@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -35,8 +37,34 @@ class LocalIndexTest(unittest.TestCase):
         self.assertEqual({row["id"] for row in self.search("学习效率")}, {"batch1-1", "batch2-1"})
         self.assertEqual(self.search("早上学习效率低")[0]["field"], "source_question")
         self.assertEqual(self.search("ｅｔｆ")[0]["id"], "batch3-2")
+        self.assertEqual(self.search("ｅｔｆ")[0]["field"], "concepts")
+        self.assertEqual(self.search("健康")[0]["field"], "concepts")
         for query in ("   ", " （）", "\" -- * ", "noresults998877"):
             self.assertEqual(self.search(query), [])
+
+    def test_fingerprint_tracks_source_replacements_and_legacy_databases(self):
+        with patch.object(local.hashlib, "sha256", wraps=local.hashlib.sha256) as digest:
+            self.assertTrue(local.is_current(self.index, self.tagged))
+            digest.assert_not_called()
+            write_jsonl(self.tagged, [{**self.rows[0], "content": "先修复睡眠"}, *self.rows[1:]])
+            self.assertFalse(local.is_current(self.index, self.tagged))
+            self.assertFalse(local.is_current(self.index, self.tagged))
+            digest.assert_called_once()
+        write_jsonl(self.tagged, self.rows)
+        self.assertTrue(local.is_current(self.index, self.tagged))
+        self.assertFalse(local.is_current(self.index, self.root / "missing.jsonl"))
+        legacy = self.root / "legacy.json"
+        self.assertFalse(local.is_current(legacy, self.tagged))
+        with closing(sqlite3.connect(local.local_path(legacy))) as database, database:
+            database.execute("CREATE TABLE info (generation TEXT, count INTEGER, model TEXT)")
+            database.execute("INSERT INTO info VALUES ('old', 3, '')")
+        self.assertFalse(local.is_current(legacy, self.tagged))
+
+    def test_source_changed_mid_build_preserves_previous_index(self):
+        with patch.object(local, "_fingerprint", side_effect=["before", "after"]):
+            with self.assertRaisesRegex(RuntimeError, "语料发生变化"):
+                build_index(self.tagged, self.index, "local", semantic=False)
+        self.assertTrue(local.is_current(self.index, self.tagged))
 
     def test_filters_before_cutoff_and_unknown_dates(self):
         self.assertEqual(self.search("学习", top_k=1, domain="健康", quote_type="方法论",
@@ -117,3 +145,22 @@ class WebTest(unittest.TestCase):
             response = self.client.post("/api/generate", json={"question": "学习", **fields})
             self.assertIn(response.status_code, [400, 422])
         self.assertFalse(self.clipboard.exists() or self.history.exists())
+
+    def test_stale_index_cannot_publish_previous_quotes(self):
+        write_jsonl(self.index.with_name("tagged.jsonl"), [{"id": "ref-1", "content": "更新后的内容"}])
+        for endpoint in ("search", "generate"):
+            response = self.client.post(f"/api/{endpoint}", json={"question": "学习"})
+            self.assertEqual(response.status_code, 409)
+        self.assertFalse(self.clipboard.exists() or self.history.exists())
+
+    def test_failed_save_preserves_both_previous_files(self):
+        response = self.client.post("/api/generate", json={"question": "学习", "top_k": 50})
+        self.assertEqual(response.status_code, 200)
+        previous = read_json(self.history)
+        self.assertEqual(previous[0]["retrieved_count"], 1)
+        for operation in ("write_json", "write_text"):
+            with patch(f"src.hymy_rag.webapp.{operation}", side_effect=OSError("disk full")):
+                failed = self.client.post("/api/generate", json={"question": "新问题"})
+            self.assertEqual(failed.status_code, 400)
+            self.assertEqual(read_json(self.history), previous)
+            self.assertEqual(self.clipboard.read_text(encoding="utf-8"), response.json()["markdown"])

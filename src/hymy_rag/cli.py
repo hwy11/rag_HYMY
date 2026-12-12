@@ -6,7 +6,7 @@ from pathlib import Path
 from .config import BACKENDS, DISTILL_DIR, FINAL_TOP_K, INDEX, PROCESSED, RETRIEVAL_BACKEND, ROOT, TAGGED
 from .cleaning import load_clean_quotes_report
 from .distill import export_corpora
-from .io import write_jsonl
+from .io import merge_jsonl_by_id, write_jsonl
 from .package import PersonaPromptMissingError, build_prompt_package, estimate_tokens
 from .search import build_index, search_index
 from .slang import write_slang_candidates
@@ -32,6 +32,7 @@ def main() -> None:
     ingest.add_argument("--keep-empty-answer", action="store_true")
     ingest.add_argument("--dedup-threshold", type=float, default=0.92)
     ingest.add_argument("--filter-level", choices=["strict", "loose", "none"], default="strict")
+    ingest.add_argument("--append", action="store_true", help="合并进已有 quotes_clean.jsonl，而不是覆盖")
 
     batches = sub.add_parser("make-tag-batches")
     batches.add_argument("--batch-size", type=int, default=20)
@@ -47,11 +48,13 @@ def main() -> None:
     tagged = sub.add_parser("import-tagged")
     tagged.add_argument("paths", nargs="+", type=Path)
     tagged.add_argument("--force", action="store_true")
+    tagged.add_argument("--merge", action="store_true", help="与已有 quotes_tagged.jsonl 按 id 合并")
 
     sub.add_parser("prepare-max", help="安装 Max 精排模型，复用本地语义索引")
     index = sub.add_parser("build-index")
     index.add_argument("--backend", choices=BACKENDS, default=RETRIEVAL_BACKEND)
     index.add_argument("--semantic", action=argparse.BooleanOptionalAction, help="local: 下载并启用中文语义模型，默认仅使用本机已有模型")
+    index.add_argument("--incremental", action="store_true", help="vector: 只索引尚未入库的新语录")
 
     persona = sub.add_parser("prepare-persona")
     persona.add_argument("--output-dir", type=Path, default=DISTILL_DIR)
@@ -103,11 +106,13 @@ def main() -> None:
                 print(f"- {reason}: {count}")
         if not report.quotes:
             raise SystemExit("没有可用语录，未覆盖现有语料。")
-        write_jsonl(PROCESSED, (quote.to_dict() for quote in report.quotes))
+        rows = (quote.to_dict() for quote in report.quotes)
+        write_jsonl(PROCESSED, merge_jsonl_by_id(PROCESSED, rows) if args.append else rows)
+        action = "合并写入" if args.append else "写入"
         print(
             f"共处理 {report.total_files} 个文件，成功 {report.successful_files}，跳过 {len(report.skipped_files)}\n"
             f"原始记录 {report.raw_rows} 条\n"
-            f"已清洗 {len(report.quotes)} 条，写入 {PROCESSED}"
+            f"已清洗 {len(report.quotes)} 条，{action} {PROCESSED}"
         )
     elif args.command == "make-tag-batches":
         summary = make_batches(
@@ -156,10 +161,17 @@ def main() -> None:
             print("失败批次：" + ", ".join(summary.failed_batches))
     elif args.command == "import-tagged":
         try:
-            result = import_tagged(args.paths, TAGGED, force=args.force)
+            result = import_tagged(args.paths, TAGGED, force=args.force, merge=args.merge)
         except TaggedImportError as exc:
             raise SystemExit(str(exc))
-        print(f"已导入 {result.count} 条打标语录，扫描 {result.files_found} 个文件，写入 {TAGGED}")
+        if args.merge:
+            print(
+                f"已合并打标语录：总计 {result.count} 条，"
+                f"本次新增 {result.added_count} 条，更新 {result.updated_count} 条，"
+                f"扫描 {result.files_found} 个文件，写入 {TAGGED}"
+            )
+        else:
+            print(f"已导入 {result.count} 条打标语录，扫描 {result.files_found} 个文件，写入 {TAGGED}")
     elif args.command == "prepare-max":
         from .retrieval import precision
 
@@ -172,19 +184,22 @@ def main() -> None:
         if args.semantic is not None and args.backend != "local":
             index.error("--semantic/--no-semantic 仅适用于 local")
         try:
-            report = build_index(TAGGED, INDEX, backend=args.backend, semantic=args.semantic)
+            report = build_index(TAGGED, INDEX, backend=args.backend, semantic=args.semantic, incremental=args.incremental)
         except (ValueError, OSError, RuntimeError) as exc:
             raise SystemExit(str(exc)) from exc
         if report.backend in ("local", "max"):
             print(f"{report.collection_name}：已索引 {report.quote_count:,} 条语录，"
                   f"耗时 {report.elapsed_seconds:.2f} 秒，磁盘 {report.disk_usage_bytes / 1048576:.1f} MiB")
         elif report.backend == "vector":
+            mode = "增量追加" if args.incremental else "全量重建"
             print(
-                f"已构建 vector 索引\n"
+                f"已{mode} vector 索引\n"
                 f"- device: {report.device}\n"
                 f"- collection: {report.collection_name}\n"
                 f"- quotes: {report.quote_count}\n"
                 f"- points: {report.point_count}\n"
+                f"- added_quotes: {report.added_quote_count}\n"
+                f"- added_points: {report.added_point_count}\n"
                 f"- total_seconds: {round(report.elapsed_seconds, 2)}\n"
                 f"- points_per_second: {round(report.points_per_second, 2)}\n"
                 f"- peak_vram_bytes: {report.peak_vram_bytes}\n"
@@ -198,6 +213,11 @@ def main() -> None:
     elif args.command == "ask":
         if not args.question.strip() or args.top_k < 1 or args.max_tokens < 0:
             ask.error("请提供问题，top-k 必须为正数，max-tokens 不能为负数。")
+        if args.backend in ("local", "max"):
+            from .retrieval import local
+
+            if not local.is_current(INDEX, TAGGED):
+                ask.error(f"索引不存在或语料已更新，请运行 python -m hymy_rag build-index --backend {args.backend}")
         domain_filters = [item.strip() for item in (args.domains or "").split(",") if item.strip()]
         results = search_index(
             INDEX,
@@ -249,7 +269,7 @@ def main() -> None:
 
             try:
                 print(f"精度 Max · {precision.device_label()}", flush=True)
-                if not local.index_info(INDEX)[1]:
+                if not local.is_current(INDEX, TAGGED) or not local.index_info(INDEX)[1]:
                     build_index(TAGGED, INDEX, backend="max")
                 else:
                     encoder.download_model()

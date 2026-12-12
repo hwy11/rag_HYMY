@@ -48,7 +48,10 @@ def download_files(directory: Path, repo: str, revision: str, files: dict[str, s
                 verify_file(target, digest)
                 continue
             temp = Path(folder) / target.name
-            url = f"https://huggingface.co/{repo}/resolve/{revision}/{name}"
+            endpoint = os.getenv("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+            if not endpoint.startswith("https://"):
+                raise ValueError("HF_ENDPOINT 必须使用 HTTPS")
+            url = f"{endpoint}/{repo}/resolve/{revision}/{name}"
             with urlopen(url, timeout=90) as response, temp.open("wb") as output:
                 shutil.copyfileobj(response, output)
             verify_file(temp, digest)

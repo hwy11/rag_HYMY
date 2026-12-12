@@ -11,7 +11,7 @@ from time import perf_counter
 from typing import Any
 
 from .config import RETRIEVAL_BACKEND
-from .io import read_jsonl, write_json
+from .io import read_json, read_jsonl, write_json
 from .models import TaggedQuote
 from .retrieval import local
 
@@ -29,21 +29,29 @@ class BuildIndexReport:
     都会统一包装成这个报告对象返回给上层 (CLI)。
     """
     backend: str
-    indexed_count: int          # 成功索引的条目数
-    quote_count: int            # 原始语录（被包含在内的）数量
-    point_count: int            # 实际生成的切分点数量（用于 vector 存储）
-    elapsed_seconds: float = 0.0 # 耗时（秒）
-    points_per_second: float = 0.0 # 每秒处理点数（速度指标）
-    peak_vram_bytes: int = 0    # 显存消耗峰值
-    disk_usage_bytes: int = 0   # 磁盘占用大小
-    device: str = "cpu"         # 使用的计算设备
-    collection_name: str | None = None # 如果是 vector，对应的集合名
+    indexed_count: int
+    quote_count: int
+    point_count: int
+    elapsed_seconds: float = 0.0
+    points_per_second: float = 0.0
+    peak_vram_bytes: int = 0
+    disk_usage_bytes: int = 0
+    device: str = "cpu"
+    collection_name: str | None = None
+    added_quote_count: int = 0
+    added_point_count: int = 0
 
 
 def build_index(
-    tagged_path: Path, index_path: Path, backend: str | None = None, *, semantic: bool | None = None,
+    tagged_path: Path,
+    index_path: Path,
+    backend: str | None = None,
+    incremental: bool = False,
+    *, semantic: bool | None = None,
 ) -> BuildIndexReport:
     selected_backend = (backend or RETRIEVAL_BACKEND).lower()
+    if incremental and selected_backend != "vector":
+        raise ValueError("--incremental 只适用于 vector，本地索引请全量重建。")
     if selected_backend in ("local", "max"):
         start = perf_counter()
         if selected_backend == "max":
@@ -90,13 +98,48 @@ def build_index(
     if selected_backend != "vector":
         raise ValueError(f"Unsupported backend: {selected_backend}")
     rows = read_jsonl(tagged_path)
-    vector_report = _get_vector_backend().rebuild_index(rows)
+    metadata_path = index_path.with_suffix(".vector.json")
+    meta = read_json(metadata_path) if incremental and metadata_path.exists() else {}
+    if incremental and (meta.get("backend") != "vector" or "indexed_quote_ids" not in meta):
+        raise ValueError("缺少可增量更新的向量索引，请先运行 build-index --backend vector。")
+    indexed_quote_ids = set(meta.get("indexed_quote_ids", []))
+    if incremental and not indexed_quote_ids.issubset({str(row.get("id")) for row in rows}):
+        raise ValueError("语料已有删除，请全量重建向量索引。")
+    rows_to_index = (
+        [row for row in rows if str(row.get("id") or "") not in indexed_quote_ids]
+        if incremental
+        else rows
+    )
+    if incremental and not rows_to_index:
+        return BuildIndexReport(
+            backend="vector",
+            indexed_count=int(meta.get("point_count") or 0),
+            quote_count=len(rows),
+            point_count=int(meta.get("point_count") or 0),
+            device=str(meta.get("device") or "cpu"),
+            collection_name=meta.get("collection_name"),
+            added_quote_count=0,
+            added_point_count=0,
+        )
+
+    vector_backend = _get_vector_backend()
+    previous_point_count = int(meta.get("point_count") or 0)
+    if incremental:
+        vector_report = vector_backend.append_index(rows_to_index)
+        all_quote_ids = sorted(indexed_quote_ids | {str(row.get("id") or "") for row in rows_to_index if row.get("id")})
+        total_points = previous_point_count + vector_report.point_count
+    else:
+        vector_report = vector_backend.rebuild_index(rows)
+        all_quote_ids = sorted(str(row.get("id") or "") for row in rows if row.get("id"))
+        total_points = vector_report.point_count
+
     write_json(
-        index_path.with_suffix(".vector.json"),
+        metadata_path,
         {
             "backend": "vector",
-            "quote_count": vector_report.quote_count,
-            "point_count": vector_report.point_count,
+            "quote_count": len(rows),
+            "point_count": total_points,
+            "indexed_quote_ids": all_quote_ids,
             "collection_name": vector_report.collection_name,
             "device": vector_report.device,
             "encode_seconds": round(vector_report.encode_seconds, 4),
@@ -108,15 +151,17 @@ def build_index(
     )
     return BuildIndexReport(
         backend="vector",
-        indexed_count=vector_report.point_count,
-        quote_count=vector_report.quote_count,
-        point_count=vector_report.point_count,
+        indexed_count=total_points,
+        quote_count=len(rows),
+        point_count=total_points,
         elapsed_seconds=vector_report.total_seconds,
         points_per_second=vector_report.points_per_second,
         peak_vram_bytes=vector_report.peak_vram_bytes,
         disk_usage_bytes=vector_report.disk_usage_bytes,
         device=vector_report.device,
         collection_name=vector_report.collection_name,
+        added_quote_count=len(rows_to_index) if incremental else len(rows),
+        added_point_count=vector_report.point_count,
     )
 
 
@@ -148,11 +193,12 @@ def search_index(
         filters = (domains, quote_types, time_sensitivities or [], date_from, preferred_time_sensitivity)
         pool = max(top_k, precision.POOL)
         candidates = local.search(index_path, query, pool * 2, *filters)[:pool]
-        if context.strip():
-            extended = local.search(index_path, query + "\n" + context.strip()[:320], pool, *filters)
+        excerpt = precision.context_excerpt(query, context)
+        if excerpt:
+            extended = local.search(index_path, excerpt + "\n" + query[:100], pool, *filters)
             seen = {row["id"] for row in candidates}
             candidates.extend(row for row in extended[:24] if row["id"] not in seen)
-        return precision.rerank(query, candidates, top_k, context)
+        return precision.rerank(query, candidates, top_k, excerpt)
     if selected_backend == "local":
         return local.search(index_path, query, top_k, domains, quote_types, time_sensitivities or [],
                             date_from, preferred_time_sensitivity)

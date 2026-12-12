@@ -1,13 +1,44 @@
 from __future__ import annotations
 
+import io
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from scripts import export_comparison
 from scripts.run_retrieval_eval import evaluate
 
 
 class EvaluationTest(unittest.TestCase):
+    def test_context_reaches_backend_and_must_match_across_reports(self):
+        case = {"id": "city", "query": "在哪里工作", "context": "留在上海", "ideal_ids": ["target"]}
+        with patch("scripts.run_retrieval_eval.search_index", return_value=[]) as search:
+            report = evaluate([case], Path("index.json"), "max", top_k=8)
+        self.assertEqual(search.call_args.kwargs["context"], case["context"])
+        self.assertEqual(report["queries"][0]["context"], case["context"])
+        sparse = json.dumps({**report, "backend": "sparse"})
+        local = json.dumps({**report, "backend": "local"})
+        args = ["export_comparison.py", "sparse.json", "local.json", "--quote-count", "1"]
+        with (
+            patch("sys.argv", args),
+            patch.object(Path, "read_text", side_effect=[sparse, local]),
+            patch.object(Path, "write_text") as output,
+        ):
+            export_comparison.main()
+            self.assertNotIn(case["context"], output.call_args.args[0])
+        report["queries"][0]["context"] = "留在北京"
+        with (
+            patch("sys.argv", [*args, "--max", "max.json"]),
+            patch("sys.stderr", new_callable=io.StringIO) as error,
+            patch.object(Path, "read_text", side_effect=[sparse, local, json.dumps(report)]),
+            patch.object(Path, "write_text") as output,
+            self.assertRaises(SystemExit),
+        ):
+            export_comparison.main()
+        output.assert_not_called()
+        self.assertIn("背景", error.getvalue())
+
     def test_unique_ids_and_partial_recall(self) -> None:
         rows = [
             {"id": "first", "query": "提问一", "ideal_ids": ["a", "b"], "domains": ["职业"]},

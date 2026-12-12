@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -19,7 +20,7 @@ from . import encoder
 WORDS = re.compile(r"[a-z0-9]+|[\u3400-\u9fff]+")
 STOP = frozenset("怎么 什么 为什 么办 如何 有没有 应该 该不 不该 要不 不要 还是 自己 一个 请问 觉得 可以 我们 现在 时候 幻哥 这个 那个 是不 不是 有没 没有 了呢".split())
 SCHEMA = """
-    CREATE TABLE info (generation TEXT, count INTEGER, model TEXT);
+    CREATE TABLE info (generation TEXT, count INTEGER, model TEXT, source_sha256 TEXT);
     CREATE TABLE docs (id INTEGER PRIMARY KEY, payload TEXT, kind TEXT, day TEXT, sensitivity TEXT);
     CREATE TABLE domains (domain TEXT, doc INTEGER, PRIMARY KEY(domain, doc)) WITHOUT ROWID;
     CREATE VIRTUAL TABLE terms USING fts5(question, answer, concepts, content='');
@@ -29,6 +30,30 @@ SCHEMA = """
 
 def local_path(index_path: Path) -> Path:
     return index_path.with_suffix(".sqlite3")
+
+
+@lru_cache(maxsize=8)
+def _source_hash(path: Path, version: tuple[int, ...]) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _fingerprint(path: Path) -> str:
+    path = path.resolve()
+    info = path.stat()
+    return _source_hash(path, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+
+
+def is_current(index_path: Path, tagged_path: Path) -> bool:
+    try:
+        with closing(_connect(index_path)) as db:
+            info = db.execute("SELECT source_sha256, model FROM info").fetchone()
+        return bool(info and info[1] in ("", encoder.REVISION) and info[0] == _fingerprint(tagged_path))
+    except (OSError, sqlite3.Error):
+        return False
 
 
 def _normalize(text: str) -> str:
@@ -59,8 +84,9 @@ def _passage(question: str, answer: str) -> str:
 
 
 def build(tagged_path: Path, index_path: Path, semantic: bool | None) -> tuple[int, str]:
+    source_hash = _fingerprint(tagged_path) if tagged_path.is_file() else None
     rows = read_jsonl(tagged_path)
-    if not rows:
+    if not rows or not source_hash:
         raise ValueError("缺少已打标语料，未改动原索引。请先运行 import-tagged。")
     if semantic is True:
         encoder.download_model()
@@ -89,7 +115,9 @@ def build(tagged_path: Path, index_path: Path, semantic: bool | None) -> tuple[i
             if model:
                 matrix = encoder.get_encoder().matrix(passages)
                 db.execute("INSERT INTO embeddings VALUES (?)", (matrix,))
-            db.execute("INSERT INTO info VALUES (?, ?, ?)", (uuid4().hex, len(rows), model))
+            db.execute("INSERT INTO info VALUES (?, ?, ?, ?)", (uuid4().hex, len(rows), model, source_hash))
+        if _fingerprint(tagged_path) != source_hash:
+            raise RuntimeError("建库期间语料发生变化，原索引未改动，请重新建库。")
         database.replace(target)
     return len(rows), model
 
@@ -204,9 +232,11 @@ def search(
                     score += 0.25
                 if preferred and row.get("time_sensitivity") == preferred:
                     score += 0.05
-                field = "semantic" if not sparse else "content"
-                if sparse and sum(term in question for term in terms) > sum(term in answer for term in terms):
-                    field = "source_question"
+                field = "semantic"
+                if sparse:
+                    question_hits = sum(term in question for term in terms)
+                    answer_hits = sum(term in answer for term in terms)
+                    field = "source_question" if question_hits > answer_hits else "content" if answer_hits else "concepts"
                 row.update(score=round(score, 6), sparse_score=round(sparse, 5), field=field)
                 if model:
                     row["dense_score"] = round(dense, 5)

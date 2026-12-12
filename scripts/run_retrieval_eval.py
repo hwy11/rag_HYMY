@@ -58,6 +58,7 @@ def evaluate(
     latencies: list[float] = []
     for item in rows:
         domains = item.get("domains") if use_domains else []
+        context = item.get("context") or ""
         id_field = "id" if item.get("ideal_ids") else "source_id"
         ideal_ids = {str(value) for value in item.get(f"ideal_{id_field}s", [])}
         start = perf_counter()
@@ -67,6 +68,7 @@ def evaluate(
             top_k=top_k,
             domains=domains,
             backend=backend,
+            context=context,
         )
         latencies.append((perf_counter() - start) * 1000)
         results = results[:top_k]
@@ -76,6 +78,7 @@ def evaluate(
             {
                 "id": item["id"],
                 "query": item["query"],
+                "context": context,
                 "latency_ms": latencies[-1],
                 "id_field": id_field,
                 f"ideal_{id_field}s": sorted(ideal_ids),

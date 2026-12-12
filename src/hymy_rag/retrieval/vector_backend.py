@@ -27,9 +27,12 @@ from ..config import (
     HF_CACHE_DIR,
     HF_ENDPOINT,
     LOCAL_MODEL_ROOT,
+    ORIGINAL_POST_BOOST,
     RECALL_TOP_K,
     RERANKER_MODEL,
     SPARSE_WEIGHT,
+    TRIGGER_CONTENT_FIELD_WEIGHT,
+    TRIGGER_FIELD_WEIGHT,
     VECTOR_DB_PATH,
 )
 
@@ -110,23 +113,35 @@ class VectorBackend:
 
     def rebuild_index(self, rows: list[dict[str, Any]]) -> VectorBuildReport:
         with self._lock:
-            return self._rebuild_index(rows)
+            return self._write_index(rows, append=False)
 
-    def _rebuild_index(self, rows: list[dict[str, Any]]) -> VectorBuildReport:
-        from qdrant_client import models
-        from tqdm import tqdm
+    def append_index(self, rows: list[dict[str, Any]]) -> VectorBuildReport:
+        """增量写入：只编码并 upsert 新语录，不删除已有 Qdrant collection。"""
+        with self._lock:
+            return self._write_index(rows, append=True)
 
+    def _write_index(self, rows: list[dict[str, Any]], *, append: bool) -> VectorBuildReport:
         started = time.perf_counter()
 
         # [核心步骤 1] 拼装数据：将传入的文本语料（如正文、触发问题等）整理成待处理的格式
         points_to_encode = self._prepare_points(rows)
-        quote_count = sum(point["payload"]["field"] == "content" for point in points_to_encode)
+        quote_count = sum(point["payload"]["field"] != "trigger_content" for point in points_to_encode)
         point_count = len(points_to_encode)
+        if append and not point_count:
+            return VectorBuildReport(
+                quote_count=0, point_count=0, encode_seconds=0.0, total_seconds=0.0,
+                points_per_second=0.0, disk_usage_bytes=_directory_size(self.db_path),
+                peak_vram_bytes=0, device=self.device, collection_name=self.collection_name,
+            )
         if not point_count:
             raise ValueError("没有可用于建库的非空语录，保留原索引")
 
+        from qdrant_client import models
+        from tqdm import tqdm
+
         client = self._client_or_create()
-        staging = f"{self.collection_name}__build_{uuid4().hex}"
+        in_place = append and client.collection_exists(self.collection_name)
+        target = self.collection_name if in_place else f"{self.collection_name}__build_{uuid4().hex}"
         if self.device == "cuda":
             import torch
 
@@ -142,9 +157,9 @@ class VectorBackend:
                 encode_started = time.perf_counter()
                 batch = self._encode_points(points_to_encode[start : start + chunk_size])
                 encode_seconds += time.perf_counter() - encode_started
-                if start == 0:
+                if start == 0 and not in_place:
                     client.create_collection(
-                        collection_name=staging,
+                        collection_name=target,
                         vectors_config={
                             "dense": models.VectorParams(
                                 size=len(batch[0].vector["dense"]), distance=models.Distance.COSINE
@@ -152,16 +167,18 @@ class VectorBackend:
                         },
                         sparse_vectors_config={"sparse": models.SparseVectorParams()},
                     )
-                client.upsert(collection_name=staging, points=batch, wait=True)
-            if client.count(collection_name=staging, exact=True).count != point_count:
-                raise RuntimeError("向量写入数量不完整，保留原索引")
+                client.upsert(collection_name=target, points=batch, wait=True)
+            if not in_place:
+                if client.count(collection_name=target, exact=True).count != point_count:
+                    raise RuntimeError("向量写入数量不完整，保留原索引")
+                self._publish_collection(client, target)
+        except BaseException:
+            if not in_place and client.collection_exists(target) and not client.get_collection_aliases(target).aliases:
+                client.delete_collection(target)
+            raise
+        finally:
             self._results.clear()
             self._query_embedding.cache_clear()
-            self._publish_collection(client, staging)
-        except BaseException:
-            if client.collection_exists(staging) and not client.get_collection_aliases(staging).aliases:
-                client.delete_collection(staging)
-            raise
 
         total_seconds = time.perf_counter() - started
         disk_usage_bytes = _directory_size(self.db_path)
@@ -278,44 +295,56 @@ class VectorBackend:
         因为别人提问时，他的句子结构可能和原问题相似，也可能和正文相似。
         """
         prepared: list[dict[str, Any]] = []
-        next_point_id = 1
-        for position, row in enumerate(rows):
-            content = str(row.get("content") or "").strip()
+        for row in rows:
+            trigger, content = _quote_trigger_and_content(row)
             if not content:
                 continue
-            quote_id = str(row.get("id") or f"row:{position}")
-            trigger = str(row.get("trigger") or row.get("source_question") or "").strip()
+            quote_id = str(row.get("id") or row.get("source_id") or "").strip()
+            if not quote_id:
+                raise ValueError("向量索引需要稳定的语录 id")
 
             # 把原始属性（日期、标签等）作为附属信息（Payload）塞进去，方便日后做条件筛选
             payload = dict(row)
             payload["quote_id"] = quote_id
             payload["trigger"] = trigger
             payload["source_question"] = str(row.get("source_question") or trigger)
-
-            # 1. 第一个点位：仅用回答正文（content）作为嵌入目标
-            prepared.append(
-                {
-                    "id": next_point_id,
-                    "text": content,
-                    "payload": {**payload, "field": "content", "point_key": f"{quote_id}::content"},
-                }
-            )
-            next_point_id += 1
-
-            if trigger and trigger != content:
-                # 2. 第二个点位：如果存在原问题，把问题和正文拼起来（用 [SEP] 隔开）作为额外的嵌入目标
+            if trigger:
+                # 问答：只索引「原问题」和「原问题+回答」，不再单独索引博主回答。
+                trigger_key = f"{quote_id}::trigger"
                 prepared.append(
                     {
-                        "id": next_point_id,
+                        "id": _point_id_from_key(trigger_key),
+                        "text": trigger,
+                        "payload": {**payload, "field": "trigger", "point_key": trigger_key},
+                    }
+                )
+                trigger_content_key = f"{quote_id}::trigger_content"
+                prepared.append(
+                    {
+                        "id": _point_id_from_key(trigger_content_key),
                         "text": f"{trigger} [SEP] {content}",
                         "payload": {
                             **payload,
                             "field": "trigger_content",
-                            "point_key": f"{quote_id}::trigger_content",
+                            "point_key": trigger_content_key,
                         },
                     }
                 )
-                next_point_id += 1
+                continue
+            # 原创帖：只有正文，检索时额外加权。
+            content_key = f"{quote_id}::content"
+            prepared.append(
+                {
+                    "id": _point_id_from_key(content_key),
+                    "text": content,
+                    "payload": {
+                        **payload,
+                        "field": "content",
+                        "is_original_post": True,
+                        "point_key": content_key,
+                    },
+                }
+            )
         return prepared
 
     def _encode_points(self, batch: list[dict[str, Any]]) -> list[models.PointStruct]:
@@ -362,18 +391,29 @@ class VectorBackend:
         sparse_hits: list[models.ScoredPoint],
     ) -> list[dict[str, Any]]:
         """
-        按语录而非点位做 Qdrant 加权 RRF（k=2）。同一路中只记首次命中的名次，
-        跨路命中的正文和原问题则累加。保留原始分数、名次和贡献最大的命中字段。
+        双路按 Qdrant 加权 RRF（k=2）融合，问答再按原问题和完整问答的权重汇总。
+        旧版正文索引仍按每路去重后的语录名次排序。
         """
         merged: dict[str, dict[str, Any]] = {}
+        field_scores: dict[str, dict[str, float]] = {}
         channels = (("dense", dense_hits, self.dense_weight), ("sparse", sparse_hits, self.sparse_weight))
         for channel, hits, weight in channels:
             if not weight:
                 continue
             seen: set[str] = set()
-            for point in sorted(hits, key=lambda hit: (-hit.score, str(hit.id))):
+            seen_fields: set[tuple[str, str]] = set()
+            ordered = sorted(hits, key=lambda hit: (-hit.score, str(hit.id)))
+            for position, point in enumerate(ordered, 1):
                 payload = point.payload or {}
-                quote_id = str(payload.get("id") or payload.get("quote_id") or f"point:{point.id}")
+                quote_id = _row_quote_id(payload) or f"point:{point.id}"
+                field_name = str(payload.get("field") or "content")
+                if (quote_id, field_name) in seen_fields:
+                    continue
+                seen_fields.add((quote_id, field_name))
+                scores = field_scores.setdefault(quote_id, {})
+                scores[field_name] = scores.get(field_name, 0.0) + 1.0 / (position / weight + 1.0)
+                if field_name == "trigger" and quote_id in merged:
+                    merged[quote_id].update(payload, point_id=str(point.id))
                 if quote_id in seen:
                     continue
                 seen.add(quote_id)
@@ -385,7 +425,7 @@ class VectorBackend:
                         "recall_score": 0.0, "dense_score": 0.0, "sparse_score": 0.0,
                     }
                 row = merged[quote_id]
-                if contribution > row["recall_score"]:
+                if contribution > row["recall_score"] and row.get("field") != "trigger":
                     row["point_id"] = str(point.id)
                     for key in ("point_key", "field"):
                         if key in payload:
@@ -393,6 +433,12 @@ class VectorBackend:
                 row["recall_score"] += contribution
                 row[f"{channel}_score"] = round(float(point.score), 4)
                 row[f"{channel}_rank"] = rank
+        for quote_id, row in merged.items():
+            scores = field_scores[quote_id]
+            if "trigger" in scores or row.get("is_original_post") or (
+                "trigger_content" in scores and row.get("trigger") and "content" not in scores
+            ):
+                row["recall_score"] = _combine_quote_recall_scores(scores)
         return sorted(merged.values(), key=lambda row: (-row["recall_score"], row["quote_id"]))
 
     def _rerank(self, query: str, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -406,18 +452,28 @@ class VectorBackend:
         if not candidates:
             return []
         reranker = self._reranker_or_create()
-        passages = [_rerank_passage(row) for row in candidates]
-        pairs = [(query, passage) for passage in dict.fromkeys(passages)]
+        plans = []
+        for row in candidates:
+            trigger, content = _quote_trigger_and_content(row)
+            if trigger and row.get("field") in ("trigger", "trigger_content"):
+                plans.append({"trigger": trigger, "trigger_content": f"{trigger} [SEP] {content}"})
+            elif row.get("is_original_post"):
+                plans.append({"content": content})
+            else:
+                plans.append({"legacy": _rerank_passage(row)})
+        unique = dict.fromkeys(passage for plan in plans for passage in plan.values())
+        pairs = [(query, passage) for passage in unique]
 
         # 让重排模型重新打分
         rerank_scores = reranker.compute_score(pairs)
         if not hasattr(rerank_scores, "__iter__"):
             rerank_scores = [rerank_scores]
         scores = {pair[1]: float(score) for pair, score in zip(pairs, rerank_scores, strict=True)}
-        reranked = [
-            {**row, "score": round(row["recall_score"], 4), "rerank_score": scores[passage]}
-            for row, passage in zip(candidates, passages, strict=True)
-        ]
+        reranked = []
+        for row, plan in zip(candidates, plans, strict=True):
+            fields = {name: scores[passage] for name, passage in plan.items()}
+            final = fields["legacy"] if "legacy" in fields else _combine_quote_recall_scores(fields)
+            reranked.append({**row, "score": round(row["recall_score"], 4), "rerank_score": final})
         reranked.sort(key=lambda row: row["rerank_score"], reverse=True)
         for row in reranked:
             row["rerank_score"] = round(row["rerank_score"], 4)
@@ -504,6 +560,34 @@ class VectorBackend:
         if local_path.exists():
             return local_path
         return model_name
+
+
+def _point_id_from_key(point_key: str) -> int:
+    # 用 point_key 生成稳定整数 id，增量 upsert 时同一条语录会覆盖旧向量。
+    digest = hashlib.blake2b(point_key.encode("utf-8"), digest_size=8).digest()
+    return int.from_bytes(digest, "little", signed=False) & ((1 << 63) - 1)
+
+
+def _row_quote_id(row: dict[str, Any]) -> str:
+    return str(row.get("id") or row.get("quote_id") or row.get("source_id") or "").strip()
+
+
+def _quote_trigger_and_content(row: dict[str, Any]) -> tuple[str, str]:
+    trigger = str(row.get("trigger") or row.get("source_question") or "").strip()
+    content = str(row.get("content") or "").strip()
+    return trigger, content
+
+
+def _combine_quote_recall_scores(field_scores: dict[str, float]) -> float:
+    trigger_score = field_scores.get("trigger", 0.0)
+    trigger_content_score = field_scores.get("trigger_content", 0.0)
+    if trigger_score or trigger_content_score:
+        return (
+            TRIGGER_FIELD_WEIGHT * trigger_score
+            + TRIGGER_CONTENT_FIELD_WEIGHT * trigger_content_score
+        )
+    content_score = field_scores.get("content", 0.0)
+    return content_score * ORIGINAL_POST_BOOST
 
 
 def _lexical_weights_to_sparse_vector(weights: dict[str, float]) -> models.SparseVector:

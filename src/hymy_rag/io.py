@@ -64,3 +64,18 @@ def write_jsonl(path: Path, rows: Iterable[dict[str, Any]]) -> None:
     with _atomic_writer(path) as file:
         for row in rows:
             file.write(encoder.encode(row) + "\n")
+
+
+def merge_jsonl_by_id(
+    existing_path: Path,
+    new_rows: Iterable[dict[str, Any]],
+    id_field: str = "id",
+) -> list[dict[str, Any]]:
+    """按 id 合并 jsonl：新数据覆盖同 id 旧记录，用于增量 ingest / import-tagged。"""
+    merged: dict[str, dict[str, Any]] = {}
+    for rows in (iter_jsonl(existing_path), new_rows):
+        for row in rows:
+            key = str(row[id_field]).strip() if row.get(id_field) is not None else ""
+            if key:
+                merged[key] = row
+    return list(merged.values())

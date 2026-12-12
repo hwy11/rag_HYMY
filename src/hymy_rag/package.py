@@ -16,7 +16,7 @@ def build_prompt_package(
     results: list[dict[str, Any]],
     template_path: Path,
     persona_dir: Path,
-    output_path: Path,
+    output_path: Path | None,
     current_context: str = "",
     persona_name: str = "meta_thinking.md",
     max_tokens: int | None = None,
@@ -24,9 +24,11 @@ def build_prompt_package(
     template = template_path.read_text(encoding="utf-8")
     persona = _load_persona(persona_dir, persona_name=persona_name)
     retrieved = _format_results(results)
+    context_block = _format_context_block(current_context)
 
     def render(prompt: str, quotes: str) -> str:
         return template.format(persona=prompt, retrieved_quotes=quotes, question=question,
+                               context_block=context_block,
                                current_date=date.today().isoformat(),
                                current_context=current_context.strip() or "暂无补充上下文。")
 
@@ -40,11 +42,13 @@ def build_prompt_package(
         remaining = available - len(persona)
         if len(first) > remaining and results:
             row = results[0]
-            retrieved = f"[{row.get('id') or row.get('source_id')}] {row['content']}"
+            reference = row.get("id") or row.get("quote_id") or row.get("source_id")
+            retrieved = f"[{reference}] {row['content']}" if reference else row["content"]
         package = render(persona, _shorten(retrieved, remaining))
         if estimate_tokens(package) > max_tokens:
             raise ValueError("模板超出预算，请提高 token 上限。")
-    write_text(output_path, package)
+    if output_path is not None:
+        write_text(output_path, package)
     return package
 
 
@@ -73,11 +77,12 @@ def _format_results(results: list[dict[str, Any]]) -> str:
     for index, row in enumerate(results, 1):
         domains = "、".join(row.get("domains") or [])
         meta_parts = [row.get("date", "unknown")]
-        if row.get("id"):
-            meta_parts.append(f"出处:{row['id']}")
+        reference = row.get("id") or row.get("quote_id") or row.get("source_id")
+        if reference:
+            meta_parts.append(f"出处:{reference}")
         if domains:
-            meta_parts.append(f"领域:{domains}")
-        meta_parts.append(f"类型:{row.get('type', 'unknown')}")
+            meta_parts.append(domains)
+        meta_parts.append(str(row.get("type", "unknown")))
         if row.get("rerank_score") is not None:
             meta_parts.append(f"rerank:{row.get('rerank_score', 0)}")
         meta_parts.append(f"recall:{row.get('score', 0)}")
@@ -106,3 +111,10 @@ def _shorten(text: str, limit: int) -> str:
 
 def estimate_tokens(text: str) -> int:
     return max(1, (len(text) + 1) // 2)
+
+
+def _format_context_block(current_context: str) -> str:
+    context = current_context.strip()
+    if not context:
+        return ""
+    return f"\n\n---\n\n# 当下处境\n\n{context}"

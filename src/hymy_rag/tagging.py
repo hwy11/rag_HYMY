@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib import error, request
 
-from .io import count_jsonl, iter_jsonl, read_json, write_json, write_jsonl, write_text
+from .io import count_jsonl, iter_jsonl, merge_jsonl_by_id, read_json, write_json, write_jsonl, write_text
 from .models import QuoteIds, TaggedQuote
 
 ACTIVE_BATCH_MANIFEST = "active_batches.json"
@@ -40,6 +40,8 @@ class RemoteTaggingError(RuntimeError):
 class TaggedImportResult:
     count: int
     files_found: int
+    added_count: int = 0
+    updated_count: int = 0
 
 
 @dataclass
@@ -144,7 +146,12 @@ def make_batches(
     }
 
 
-def import_tagged(paths: list[Path], output_path: Path, force: bool = False) -> TaggedImportResult:
+def import_tagged(
+    paths: list[Path],
+    output_path: Path,
+    force: bool = False,
+    merge: bool = False,
+) -> TaggedImportResult:
     resolved_paths = _expand_json_paths(paths)
     if not resolved_paths:
         raise TaggedImportError("未找到任何打标文件，请检查路径")
@@ -166,6 +173,18 @@ def import_tagged(paths: list[Path], output_path: Path, force: bool = False) -> 
                     yield quote.to_dict()
         if not count and not force:
             raise TaggedImportError("导入结果为 0 条，已拒绝覆盖已有 quotes_tagged.jsonl；如需强制覆盖，请加 --force")
+
+    if merge:
+        existing_ids = {str(row["id"]).strip() for row in iter_jsonl(output_path) if row.get("id") is not None}
+        merged_rows = merge_jsonl_by_id(output_path, tagged_rows())
+        added_count = len(merged_rows) - len(existing_ids - {""})
+        write_jsonl(output_path, merged_rows)
+        return TaggedImportResult(
+            count=len(merged_rows),
+            files_found=len(resolved_paths),
+            added_count=added_count,
+            updated_count=count - added_count,
+        )
 
     write_jsonl(output_path, tagged_rows())
     return TaggedImportResult(count=count, files_found=len(resolved_paths))

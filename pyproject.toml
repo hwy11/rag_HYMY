@@ -5,6 +5,7 @@ description = "Local RAG pipeline for HYMY quote knowledge base"
 requires-python = ">=3.10"
 dependencies = [
   "fastapi>=0.116,<1.0",
+  "filelock>=3.13,<5",
   "pydantic>=2.7,<3",
   "uvicorn>=0.35,<1.0",
 ]

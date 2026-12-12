@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
 from src.hymy_rag.cleaning import load_clean_quotes, load_clean_quotes_report
 from src.hymy_rag.distill import export_corpora, export_domain_corpora, export_master_corpus
-from src.hymy_rag.io import count_jsonl, read_json, read_jsonl, write_json, write_jsonl
+from src.hymy_rag.io import count_jsonl, merge_jsonl_by_id, read_json, read_jsonl, write_json, write_jsonl
+from src.hymy_rag.package import build_prompt_package, estimate_tokens
 from src.hymy_rag.tagging import (
     ACTIVE_BATCH_MANIFEST,
     TaggedImportError,
@@ -70,6 +72,52 @@ class IngestPipelineTest(unittest.TestCase):
                     import_tagged([self.raw], self.clean)
                 self.assertEqual(read_jsonl(self.clean), original)
                 self.assertEqual(set(self.root.iterdir()), {self.clean, self.raw})
+
+    def test_merge_updates_old_records_and_retains_collisions_within_import(self) -> None:
+        write_jsonl(self.clean, [{"id": "same", "content": "旧版"}, {"id": "other", "content": "不变"}])
+        replacement = {"id": "same", "content": "修订版", "source_question": "问题一"}
+        variant = dict(replacement, source_question="问题二")
+        write_json(self.raw, [replacement, variant, replacement])
+        result = import_tagged([self.raw], self.clean, merge=True)
+        self.assertEqual((result.count, result.added_count, result.updated_count), (3, 1, 1))
+        rows = read_jsonl(self.clean)
+        self.assertEqual([row["content"] for row in rows], ["修订版", "不变", "修订版"])
+        self.assertTrue(rows[-1]["id"].startswith("same~"))
+        repeated = import_tagged([self.raw], self.clean, merge=True)
+        self.assertEqual((repeated.count, repeated.added_count, repeated.updated_count), (3, 0, 2))
+        self.assertEqual(read_jsonl(self.clean), rows)
+        write_json(self.raw, [])
+        with self.assertRaises(TaggedImportError):
+            import_tagged([self.raw], self.clean, merge=True)
+        self.assertEqual(read_jsonl(self.clean), rows)
+
+    def test_merge_respects_custom_key_and_numeric_zero(self) -> None:
+        write_jsonl(self.clean, [{"ref": 0, "content": "旧版"}])
+        updated = {"ref": "0", "content": "新版"}
+        self.assertEqual(merge_jsonl_by_id(self.clean, iter([updated, {}]), id_field="ref"), [updated])
+
+    def test_optional_context_and_legacy_template_keep_question_and_source(self) -> None:
+        persona = self.root / "meta_thinking.md"
+        persona.write_text("设定" * 500, encoding="utf-8")
+        template = self.root / "template.md"
+        result = {"id": "quote-7", "source_question": "原题", "trigger": "备用", "content": "正文"}
+        args = ("问题", [result], template, self.root, self.root / "package.md")
+        prefix = "{persona}\n{retrieved_quotes}\n{question}"
+        template.write_text(prefix + "{context_block}", encoding="utf-8")
+        package = build_prompt_package(*args[:4], output_path=None, current_context="  ")
+        self.assertFalse(args[-1].exists())
+        self.assertNotIn("当下处境", package)
+        self.assertIn("原问题：原题", package)
+        self.assertNotIn("备用", package)
+        limited = build_prompt_package(*args, current_context=" 背景 ", max_tokens=100)
+        self.assertIn("出处:quote-7", limited)
+        self.assertIn("问题\n\n---\n\n# 当下处境\n\n背景", limited)
+        self.assertLessEqual(estimate_tokens(limited), 100)
+        template.write_text(prefix + "\n{current_date}\n{current_context}", encoding="utf-8")
+        legacy = build_prompt_package(*args, current_context="背景", max_tokens=100)
+        self.assertIn(f"问题\n{date.today().isoformat()}\n背景", legacy)
+        self.assertIn("出处:quote-7", legacy)
+        self.assertLessEqual(estimate_tokens(legacy), 100)
 
     def test_dry_run_does_not_delete_or_create_any_files(self) -> None:
         original = {"id": "one", "content": "回答", "domains": ["学习"], "type": "方法论"}

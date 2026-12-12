@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from functools import lru_cache
 from importlib.util import find_spec
 from threading import Lock
@@ -9,6 +10,7 @@ from typing import Any
 
 from ..config import LOCAL_MODEL_ROOT, _detect_device
 from . import encoder
+from .local import _tokens
 
 
 MODEL = "Qwen3-Reranker-0.6B"
@@ -21,6 +23,11 @@ FILES = {
 }
 MODEL_PATH = LOCAL_MODEL_ROOT / MODEL
 POOL = 64
+CONTEXT_LIMIT = 240
+CONSTRAINT = re.compile(
+    r"必须|只能|不能|不得|无法|不接受|不考虑|不允许|不超过|不能低于|至少|最多|不愿|不要|不想|"
+    r"预算|限制|约束|底线|要求|前提|上限|下限|期限|目标|优先|希望|绝不|\b(?:must|only|cannot|budget)\b", re.I
+)
 _lock = Lock()
 PREFIX = (
     '<|im_start|>system\nJudge whether the Document meets the requirements based on the Query '
@@ -71,6 +78,31 @@ def _clip(text: str, limit: int) -> str:
         return text
     half = limit // 2
     return text[:half] + "…" + text[-half:]
+
+
+def context_excerpt(query: str, context: str) -> str:
+    text = context.strip()
+    if len(text) <= CONTEXT_LIMIT:
+        return text
+    terms = set(_tokens(query, query=True))
+    pieces = {}
+    for sentence in re.split(r"(?<=[。！？；!?;])|\n+", text):
+        for start in range(0, len(sentence), 36):
+            piece = sentence[start:start + 56].strip()
+            if piece and piece not in pieces:
+                overlap = len(terms.intersection(_tokens(piece)))
+                constraints = list(CONSTRAINT.finditer(piece))
+                weight = 12 * bool(constraints) + 4 * bool(re.search(r"\d", piece)) + min(overlap, 8)
+                pieces[piece] = (weight, len(constraints), -constraints[0].start() if constraints else 0)
+            if start + 56 >= len(sentence):
+                break
+    selected = []
+    remaining = CONTEXT_LIMIT
+    for piece in sorted(pieces, key=pieces.get, reverse=True):
+        if len(piece) <= remaining:
+            selected.append(piece)
+            remaining -= len(piece) + 1
+    return "\n".join(selected)
 
 
 def _passage(row: dict[str, Any]) -> str:
@@ -146,8 +178,9 @@ def rerank(query: str, candidates: list[dict[str, Any]], top_k: int, context: st
     if not candidates:
         return []
     prompt = _clip(query, 600)
-    if context.strip():
-        prompt += "\n背景：" + _clip(context.strip(), 480)
+    excerpt = context_excerpt(query, context)
+    if excerpt:
+        prompt += "\n背景：" + excerpt
     passages = tuple(_passage(row) for row in candidates)
     unique = tuple(dict.fromkeys(passages))
     with _lock:

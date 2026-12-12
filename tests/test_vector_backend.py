@@ -9,7 +9,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from src.hymy_rag.io import read_json, write_json, write_jsonl
 from src.hymy_rag.retrieval.vector_backend import SearchFilters, VectorBackend
+from src.hymy_rag.search import build_index
 
 
 def point(identifier, quote_id, score, field="content"):
@@ -18,6 +20,29 @@ def point(identifier, quote_id, score, field="content"):
         score=score,
         payload={"id": quote_id, "source_id": "1", "field": field},
     )
+
+
+class IncrementalMetadataTest(unittest.TestCase):
+    def test_append_reads_the_vector_manifest_not_sparse_json(self):
+        with tempfile.TemporaryDirectory() as folder, patch("src.hymy_rag.search._get_vector_backend") as backend:
+            index = Path(folder) / "index.json"
+            tagged = Path(folder) / "tagged.jsonl"
+            write_json(index, {"backend": "sparse"})
+            first = {"id": "a", "content": "回答一"}
+            second = {"id": "b", "content": "回答二"}
+            write_jsonl(tagged, [first])
+            report = SimpleNamespace(point_count=2, total_seconds=1, encode_seconds=1, points_per_second=2,
+                                     disk_usage_bytes=10, peak_vram_bytes=0, device="cpu", collection_name="quotes")
+            backend.return_value.rebuild_index.return_value = report
+            backend.return_value.append_index.return_value = report
+            build_index(tagged, index, "vector")
+            write_jsonl(tagged, [first, second])
+            added = build_index(tagged, index, "vector", incremental=True)
+            duplicate = build_index(tagged, index, "vector", incremental=True)
+            backend.return_value.append_index.assert_called_once_with([second])
+            self.assertEqual((added.point_count, added.added_quote_count), (4, 1))
+            self.assertEqual((duplicate.point_count, duplicate.added_quote_count), (4, 0))
+            self.assertEqual(read_json(index), {"backend": "sparse"})
 
 
 class VectorRankingTest(unittest.TestCase):
@@ -48,6 +73,25 @@ class VectorRankingTest(unittest.TestCase):
         self.assertEqual([row["id"] for row in rows], ["c", "a", "b"])
         self.backend._reranker.compute_score.assert_called_once_with(
             [("query", "原问题：why\n回答：same"), ("query", "other")]
+        )
+
+    def test_trigger_first_weights_apply_to_fusion_and_unique_rerank_pairs(self):
+        trigger = point(1, "a", 0.8, "trigger")
+        combined = point(2, "a", 1.0, "trigger_content")
+        for hit in (trigger, combined):
+            hit.payload.update(trigger="why", content="answer")
+        post = point(3, "post", 0.5)
+        post.payload.update(content="post", is_original_post=True)
+        rows = self.backend._fuse_hits([combined, trigger, post], [trigger])
+        self.assertEqual([row["field"] for row in rows], ["trigger", "content"])
+        self.assertAlmostEqual(rows[0]["recall_score"], 0.7 * (1 / 5 + 1 / 3) + 0.3 / 3)
+        self.assertAlmostEqual(rows[1]["recall_score"], 1.25 / 7)
+        self.backend._reranker = Mock()
+        self.backend._reranker.compute_score.return_value = [1.0, 0.5, 0.8]
+        ranked = self.backend._rerank("query", [*rows, {**rows[0], "id": "second"}])
+        self.assertEqual([row["rerank_score"] for row in ranked], [1.0, 0.85, 0.85])
+        self.backend._reranker.compute_score.assert_called_once_with(
+            [("query", "why"), ("query", "why [SEP] answer"), ("query", "post")]
         )
 
     def test_concurrent_cache_reuses_ranking_and_isolates_results(self):
@@ -142,3 +186,17 @@ class VectorQdrantTest(unittest.TestCase):
                 self.backend.rebuild_index([{"id": "new", "content": "second"}])
         self.assertEqual(len(self.client.get_collections().collections), 1)
         self.assertEqual(self.backend.search("query")[0]["id"], "old")
+
+    def test_append_reuses_collection_and_invalidates_cached_results(self):
+        self.assertEqual(self.backend.append_index([]).point_count, 0)
+        first = {"id": "old", "source_id": "1", "content": "post"}
+        self.assertEqual(self.backend.append_index([first]).point_count, 1)
+        self.assertEqual(len(self.backend.search("query")), 1)
+        reply = {"id": "new", "source_id": "1", "content": "reply", "trigger": "why"}
+        report = self.backend.append_index([reply])
+        self.assertEqual((report.quote_count, report.point_count), (1, 2))
+        self.assertEqual(self.backend._embedder.encode.call_args.args[0], ["why", "why [SEP] reply"])
+        self.assertEqual({row["id"] for row in self.backend.search("query")}, {"old", "new"})
+        self.backend.append_index([reply])
+        self.assertEqual(self.client.count(self.backend.collection_name).count, 3)
+        self.assertEqual(len(self.client.get_collections().collections), 1)

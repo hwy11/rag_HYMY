@@ -23,6 +23,7 @@ let requestId = 0;
 let promptOffset = 0;
 let toastTimer;
 let mode;
+let generating = false;
 
 function selectMode(next) {
   mode = next;
@@ -96,7 +97,7 @@ function drawHistory() {
   byId('historyCount').textContent = `${meta.history.length} 条记录`;
   byId('records').innerHTML = meta.history.map((row, index) => `
     <button class="line" data-record="${index}">${icon('clock')}<span>${escape(row.question)}
-      <small>${escape(row.timestamp)} · ${row.backend === 'max' ? '精度 Max · ' : ''}${escape(row.top_k)} 条语录 · ${fmt(row.token_estimate || 0)} tokens</small></span>
+      <small>${escape(row.timestamp)} · ${row.backend === 'max' ? '精度 Max · ' : ''}${row.retrieved_count == null ? '请求' : '召回'} ${escape(row.retrieved_count ?? row.top_k)} 条 · ${fmt(row.token_estimate || 0)} tokens</small></span>
       ${icon('arrow-right')}</button>`).join('') || '<p class="muted">暂无生成记录</p>';
 }
 
@@ -120,7 +121,7 @@ function invalidate() {
   byId('results').hidden = true;
   byId('suggestions').hidden = false;
   byId('submit').disabled = false;
-  byId('generate').disabled = false;
+  byId('generate').disabled = generating;
 }
 
 function restore(row = {}) {
@@ -155,7 +156,7 @@ function showQuotes({retrieved, elapsed_ms, backend, device}) {
   byId('quotes').innerHTML = retrieved.map((row, index) => {
     const question = row.source_question || row.trigger;
     const ref = row.id || row.quote_id || row.source_id;
-    const fields = {source_question: '原问题', trigger: '原问题', content: '正文', semantic: '语义'};
+    const fields = {source_question: '原问题', trigger: '原问题', trigger_content: '完整问答', content: '正文', concepts: '标签或摘要', semantic: '语义'};
     return `<article><div class="source"><b>${String(index + 1).padStart(2, '0')}</b>
       ${escape((row.domains || []).join(' · '))} <small>${escape(row.date)}</small>
       <button class="icon" title="复制原话" aria-label="复制原话" data-copy="${index}">${icon('copy')}</button></div>
@@ -173,10 +174,11 @@ function showQuotes({retrieved, elapsed_ms, backend, device}) {
 }
 
 async function search(generate = false) {
-  if (byId('submit').disabled) return;
+  if (byId('submit').disabled || (generate && generating)) return;
   if (!byId('question').value.trim()) return notify('请输入问题');
   if (!byId('composer').reportValidity()) return;
   const current = ++requestId;
+  if (generate) generating = true;
   byId('submit').disabled = byId('generate').disabled = true;
   byId('submitLabel').textContent = mode === 'max' ? '精排中…' : '检索中…';
   const body = {
@@ -188,20 +190,22 @@ async function search(generate = false) {
   };
   try {
     const data = await api(generate ? '/api/generate' : '/api/search', body);
+    if (current !== requestId) return;
     if (generate) {
       meta.history = data.history;
       drawHistory();
     }
-    if (current !== requestId) return;
     showQuotes(data);
     if (generate) dialog(`提问包 · 约 ${fmt(data.token_estimate)} tokens`, data.markdown, 'package');
   } catch (error) {
     if (current === requestId) notify(error.message);
   } finally {
+    if (generate) generating = false;
     if (current === requestId) {
-      byId('submit').disabled = byId('generate').disabled = false;
+      byId('submit').disabled = false;
       byId('submitLabel').textContent = '检索语录';
     }
+    byId('generate').disabled = generating || byId('submit').disabled;
   }
 }
 
@@ -249,7 +253,10 @@ function init() {
       document.body.classList.remove('open');
       if (byId('question').value.trim()) search();
     } else if (query) {
+      const replay = button.dataset.replay;
+      if (replay === 'max' && !meta.max_ready) return notify('请在精度 Max 工作台复查此题');
       if (byId('search').hidden) restore();
+      if (replay) selectMode(replay);
       byId('question').value = query;
       invalidate();
       search();
@@ -350,7 +357,7 @@ function drawReport(version) {
       const difference = (before || 9) - (after || 9);
       if ((filter === 'up' && difference <= 0) || (filter === 'down' && difference >= 0) || (filter === 'miss' && after)) return '';
       const change = !difference ? '持平' : !before ? '新命中' : !after ? '未命中' : Math.abs(difference);
-      return `<tr><td><button data-query="${escape(query)}">${escape(query)}</button></td>
+      return `<tr><td><button data-replay="${version}" data-query="${escape(query)}">${escape(query)}</button></td>
         <td>${before || '未命中'}</td><td>${after || '未命中'}</td>
         <td class="${difference > 0 ? 'up' : difference < 0 ? 'down' : ''}">${difference ? icon(difference > 0 ? 'arrow-up-right' : 'arrow-down-right') : ''}${change}</td></tr>`;
     }).join('') || '<tr><td colspan="4">没有符合条件的问题</td></tr>';
